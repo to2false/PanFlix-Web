@@ -12,6 +12,81 @@ use std::{
 };
 
 #[tokio::test]
+async fn telegram_search_runs_enabled_channels_in_parallel() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let ready = Arc::new(tokio::sync::Barrier::new(2));
+    let api = Router::new().route(
+        "/{id}",
+        get(
+            move |axum::extract::Path(id): axum::extract::Path<String>,
+                  Query(q): Query<HashMap<String, String>>| async move {
+                let before = q.get("before").cloned().unwrap_or_default();
+                seen.lock().unwrap().push(format!("{id}/{before}"));
+                if id == "offline" {
+                    return "unavailable".to_string();
+                }
+                if !before.is_empty() {
+                    return r#"<div class="tgme_channel_history"></div>"#.to_string();
+                }
+                // Neither successful channel can respond until both requests have arrived.
+                ready.wait().await;
+                format!(
+                    r#"<div class="tgme_widget_message" data-post="{id}/42">
+                <div class="tgme_widget_message_text">剧<br>https://pan.quark.cn/s/shared</div>
+                <time datetime="2025-01-01T12:00:00+00:00"></time></div>"#
+                )
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let mut settings: Settings = serde_json::from_value(json!({
+        "channels":["legacy","offline", {"id":"https://t.me/News/","name":"新闻","enabled":false},
+                    {"id":"@SHOW","name":"剧集","enabled":true}]
+    }))
+    .unwrap();
+    settings.validate().unwrap();
+    let mut client = Clients::new(settings).unwrap();
+    client.telegram_url = base;
+    for all_pages in [false, true] {
+        let results = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if all_pages {
+                client.search("剧").await
+            } else {
+                client.search_page("剧", None, None).await
+            }
+        })
+        .await
+        .expect("enabled channels must overlap")
+        .unwrap();
+        assert_eq!(results.resources.len(), 1);
+        assert_eq!(results.resources[0].channel, "legacy");
+        assert_eq!(results.warnings.len(), 1);
+        assert!(results.warnings[0].contains("@offline"));
+        let mut actual = std::mem::take(&mut *calls.lock().unwrap());
+        actual.sort();
+        if all_pages {
+            assert_eq!(
+                actual,
+                ["legacy/", "legacy/42", "offline/", "show/", "show/42"]
+            );
+        } else {
+            assert_eq!(actual, ["legacy/", "offline/", "show/"]);
+        }
+    }
+    client.settings.telegram = false;
+    assert!(client.search("剧").await.is_err());
+    client.settings.telegram = true;
+    client.settings.channels.retain(|c| c.id == "news");
+    assert_eq!(client.settings.channels[0].name, "新闻");
+    assert!(client.search("剧").await.is_err());
+    assert!(calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn preview_transfer_retry_and_stop() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let directory = calls.clone();
@@ -35,23 +110,33 @@ async fn preview_transfer_retry_and_stop() {
             }
         }))
         .route("/public",get(|Query(q):Query<HashMap<String,String>>|async move {
-            assert_eq!(q["q"],"剧 & 年番");
+            assert_eq!(q["q"],"仙逆 & TV");
             if q.contains_key("before"){
+                if q["before"] == "42" {
+                    return r#"<div class="tgme_widget_message" data-post="public/41">
+                    <div class="tgme_widget_message_text">名称：<b>仙逆</b> &amp; TV<br>提取码: AB12<a href="https://pan.quark.cn/s/backup">备用</a></div>
+                    <time datetime="2025-01-01T12:00:00+00:00"></time></div>"#
+                }
                 assert_eq!(q["before"],"41");
                 return r#"<div class="tgme_channel_history"></div>"#
             }
-            r#"<div class="tgme_widget_message" data-post="public/42">
-            <div class="tgme_widget_message_text">剧<br>提取码: AB12<a href="https://pan.quark.cn/s/test">链接</a></div>
-            <time datetime="2025-01-02T12:00:00+00:00"></time></div>
-            <div class="tgme_widget_message" data-post="public/41">
-            <div class="tgme_widget_message_text">剧<br>提取码: AB12<a href="https://pan.quark.cn/s/backup">备用</a></div>
-            <time datetime="2025-01-01T12:00:00+00:00"></time></div>"#
+            r#"<div class="tgme_widget_message" data-post="public/43">
+            <div class="tgme_widget_message_text">凡人修仙，逆风翻盘 &amp; TV<br>提取码: AB12<a href="https://pan.quark.cn/s/unrelated">链接</a></div>
+            <time datetime="2025-01-03T12:00:00+00:00"></time></div>
+            <div class="tgme_widget_message" data-post="public/42">
+            <div class="tgme_widget_message_text">年番合集<br>收录：仙 逆&amp;tv<br>提取码: AB12<a href="https://pan.quark.cn/s/test">链接</a></div>
+            <time datetime="2025-01-02T12:00:00+00:00"></time></div>"#
         }))
         .route("/share/sharepage/token",post(|Json(v):Json<Value>|async move{
             assert_eq!(v["passcode"],"AB12");
             Json(json!({"code":0,"data":{"stoken":"token"}}))
         }))
-        .route("/share/sharepage/detail",get(||async{Json(json!({"code":0,"data":{"list":[
+        .route("/share/sharepage/detail",get(|Query(q):Query<HashMap<String,String>>|async move{
+            if q["pdir_fid"]=="0" {
+                return Json(json!({"code":0,"data":{"list":[{"fid":"season","dir":true,"file_name":"第一季"}]}}))
+            }
+            assert_eq!(q["pdir_fid"],"season");
+            Json(json!({"code":0,"data":{"list":[
             {"fid":"2","file_name":"S01E199.mp4","dir":false,"share_fid_token":"key"},
             {"fid":"3","file_name":"剧.S01E200.mp4","dir":false,"share_fid_token":"key200"}
         ]}}))}))
@@ -87,7 +172,11 @@ async fn preview_transfer_retry_and_stop() {
     let settings = Settings {
         tmdb: "test".into(),
         cookie: "test=1".into(),
-        channels: vec!["public".into()],
+        channels: vec![Channel {
+            id: "public".into(),
+            name: String::new(),
+            enabled: true,
+        }],
         ..Default::default()
     };
     let mut client = Clients::new(settings.clone()).unwrap();
@@ -98,13 +187,14 @@ async fn preview_transfer_retry_and_stop() {
     let db = Store::open(dir.path().join("history.db")).unwrap();
     let sub = || {
         serde_json::from_value(
-            json!({"tmdb_id":1,"title":"剧","keyword":"剧 & 年番","directory":"/",
+            json!({"tmdb_id":1,"title":"剧","keyword":"仙逆 & TV","directory":"/",
         "season":1,"start":198,"enabled":true}),
         )
         .unwrap()
     };
     let id = db.save(None, &sub()).unwrap();
     let preview = Task::check(&client, &settings, sub(), None, Trigger::Preview).await;
+    assert_eq!(preview.searched, Some(2));
     assert_eq!(preview.matches.len(), 2, "{}", preview.summary.status);
     assert!(
         preview
@@ -226,4 +316,222 @@ async fn tmdb_web_without_credentials_and_api_with_credentials() {
         assert!(api.shows("剧 & TV").await.unwrap().is_empty());
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn manual_search_browse_and_transfer() {
+    use crate::{server, service};
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let channels = calls.clone();
+    let folders = calls.clone();
+    let writes = calls.clone();
+    let destination = calls.clone();
+    let api = Router::new()
+        .route("/{id}", get(move |
+            axum::extract::Path(id): axum::extract::Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+        | async move {
+            let before = q.get("before").cloned().unwrap_or_default();
+            channels.lock().unwrap().push(format!("{id}/{before}"));
+            if q["q"] == "仙逆" {
+                let message = |num, text| format!(r#"<div class="tgme_widget_message" data-post="{id}/{num}">
+                    <div class="tgme_widget_message_text">{text}<br><a href="https://pan.quark.cn/s/{id}{num}">夸克</a></div>
+                    <time datetime="2025-01-{num}T12:00:00+00:00"></time></div>"#);
+                return match (id.as_str(), before.as_str()) {
+                    ("show", "") => [
+                        message(15, "凡人修仙：我靠小树苗逆仙途"),
+                        message(14, "年番合集<br>包含《仙逆》"),
+                        message(13, "名称：<b>仙</b><i>逆</i> 4K 更新至172集<br>描述：国漫"),
+                    ].concat(),
+                    ("show", "13") => message(12, "资源名称: 仙 逆 1080P"),
+                    ("anime", "") => message(11, "修仙界里我最狂<br>逆风翻盘"),
+                    ("anime", "11") => message(10, "名称：<br>仙逆 剧场版"),
+                    _ => r#"<div class="tgme_channel_history"></div>"#.to_string(),
+                };
+            }
+            let num = match before.as_str() {
+                "" => 42,
+                "42" => 40,
+                _ => return r#"<div class="tgme_channel_history"></div>"#.to_owned(),
+            };
+            format!(r#"<div class="tgme_widget_message" data-post="{id}/{num}">
+              <div class="tgme_widget_message_text">凡人修仙传 · 更新至第{num}集<br>年番合集 #国漫 #4K<br>https://pan.quark.cn/s/{id}{num}</div>
+              <time datetime="2025-01-02T12:00:00+00:00"></time></div>"#)
+        }))
+        .route("/share/sharepage/token", post(|Json(v): Json<Value>| async move {
+            if v["pwd_id"] == "show40" {
+                return Json(json!({"code": 404}));
+            }
+            Json(json!({"code":0,"data":{"stoken":"secret"}}))
+        }))
+        .route("/share/sharepage/detail", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            let key = format!("{}/{}",q["pdir_fid"],q["_page"]);
+            folders.lock().unwrap().push(key.clone());
+            let list = match key.as_str() {
+                "0/1" => vec![
+                    json!({"fid":"a","file_name":"第一季","dir":true}),
+                    json!({"fid":"b","file_name":"第二季","dir":true}),
+                    json!({"fid":"c","file_name":"花絮","dir":true}),
+                ],
+                "a/1" => (1..=50).map(|n| json!({
+                    "fid":n.to_string(), "file_name":format!("第{n}集.mp4"),
+                    "size":1234567890, "dir":false, "share_fid_token":"private"
+                })).collect(),
+                "a/2" => vec![json!({"fid":"51","file_name":"第51集.mp4","dir":false,"share_fid_token":"key51"})],
+                "b/1" => vec![json!({"fid":"52","file_name":"第52集.mp4","dir":false,"share_fid_token":"key52"})],
+                _ => vec![]
+            };
+            let total = if q["pdir_fid"] == "a" { 51 } else { list.len() };
+            Json(json!({"code":0,"data":{"list":list},"metadata":{"_total":total}}))
+        }))
+        .route("/file/sort", get(move || async move {
+            let mut list = vec![];
+            if destination.lock().unwrap().iter().any(|call| call.starts_with("save ")) {
+                list = vec![
+                    json!({"fid":"saved51","file_name":"第51集.mp4","dir":false}),
+                    json!({"fid":"saved52","file_name":"第52集.mp4","dir":false}),
+                ];
+            }
+            Json(json!({"code":0,"data":{"list":list}}))
+        }))
+        .route("/share/sharepage/save", post(move |Json(v): Json<Value>| async move {
+            writes.lock().unwrap().push(format!("save {}", v["fid_token_list"]));
+            Json(json!({"code":0,"data":{"task_id":"transfer"}}))
+        }))
+        .route("/task", get(|| async {
+            Json(json!({"code":0,"data":{
+                "status":2, "save_as":{"save_as_top_fids":["saved51","saved52"]}
+            }}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Store::open(dir.path().join("manual.db")).unwrap();
+    repo.configure(
+        &serde_json::from_value(json!({
+            "tmdb":base, "cookie":"test=1","channels":[
+                {"id":"show","name":"夸克云盘综合资源","enabled":true},
+                {"id":"anime","name":"盘酱酱Club","enabled":true},
+                {"id":"off","name":"已停用","enabled":false}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = server::router(Arc::new(service::Application {
+        repo: Arc::new(repo),
+        connect: |s| {
+            let mut client = Clients::new(s)?;
+            client.quark_url = client.settings.tmdb.clone();
+            client.telegram_url = client.settings.tmdb.clone();
+            Ok(Arc::new(client))
+        },
+        checks: Default::default(),
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let search = |params: &str| http.get(format!("{url}/api/search?q=凡人修仙传{params}"));
+    let first: Value = search("").send().await.unwrap().json().await.unwrap();
+    let mut initial_calls = std::mem::take(&mut *calls.lock().unwrap());
+    initial_calls.sort();
+    assert_eq!(initial_calls, ["anime/", "show/"]);
+    assert_eq!(first["next"], json!({"show":42,"anime":42}));
+    assert_eq!(
+        search("&channel=off&before=42")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    let next: Value = search("&channel=show&before=42")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        next["resources"][0]["share_url"],
+        "https://pan.quark.cn/s/show40"
+    );
+    assert_eq!(*calls.lock().unwrap(), ["show/42"]);
+    calls.lock().unwrap().clear();
+    let results: Value = http
+        .get(format!("{url}/api/search?q=仙逆"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = results["resources"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(results["next"], json!({"show":13,"anime":11}));
+    let title = items
+        .iter()
+        .find(|item| item["share_url"] == "https://pan.quark.cn/s/show13")
+        .unwrap();
+    assert_eq!(title["title"], "仙逆 4K 更新至172集");
+    assert!(
+        title["description"]
+            .as_str()
+            .unwrap()
+            .contains("仙逆 4K 更新至172集\n描述：国漫")
+    );
+    let older: Value = http
+        .get(format!("{url}/api/search?q=仙逆&channel=anime&before=11"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(older["resources"][0]["title"], "仙逆 剧场版");
+    calls.lock().unwrap().clear();
+    let browse = |folder: &str, page: u32| {
+        http.post(format!("{url}/api/files"))
+            .json(&json!({"share_url":"https://pan.quark.cn/s/show42","folder":folder,"page":page}))
+    };
+    let expired = http
+        .post(format!("{url}/api/files"))
+        .json(&json!({
+            "share_url":next["resources"][0]["share_url"],"folder":"0","page":1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 502);
+    assert!(expired.text().await.unwrap().contains("分享失效"));
+    let root: Value = browse("0", 1).send().await.unwrap().json().await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["0/1"]);
+    assert_eq!(root["files"][0]["dir"], true);
+    let one: Value = browse("a", 1).send().await.unwrap().json().await.unwrap();
+    assert_eq!(one["has_more"], true);
+    assert_eq!(one["files"][0]["size"], 1234567890);
+    assert!(!one.to_string().contains("private"));
+    let two: Value = browse("a", 2).send().await.unwrap().json().await.unwrap();
+    assert_eq!(two["has_more"], false);
+    assert_eq!(*calls.lock().unwrap(), ["0/1", "a/1", "a/2"]);
+    calls.lock().unwrap().clear();
+    let transfer = |fid: &str| {
+        http.post(format!("{url}/api/transfer")).json(&json!({
+            "link":{"share_url":"https://pan.quark.cn/s/show42"},"directory":"/",
+            "files":[{"fid":"51","folder":"a","page":2},{"fid":fid,"folder":"b","page":1}]
+        }))
+    };
+    assert_eq!(transfer("missing").send().await.unwrap().status(), 422);
+    assert_eq!(*calls.lock().unwrap(), ["a/2", "b/1"]);
+    calls.lock().unwrap().clear();
+    let result: Value = transfer("52").send().await.unwrap().json().await.unwrap();
+    assert_eq!(result, json!({"saved":2,"total":2}));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["a/2", "b/1", r#"save ["key51","key52"]"#]
+    );
+    web.abort();
+    upstream.abort();
 }

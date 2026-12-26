@@ -54,6 +54,10 @@ pub fn router(app: service::App) -> Router {
             get(service::settings).put(service::configure),
         )
         .route("/api/settings/test/{kind}", post(service::test))
+        .route(
+            "/api/settings/test/telegram/{id}",
+            post(service::test_channel),
+        )
         .route("/api/shows", get(service::shows))
         .route("/api/shows/{id}", get(service::series))
         .route("/api/shows/{id}/{season}", get(service::season))

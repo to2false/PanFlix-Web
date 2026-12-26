@@ -7,7 +7,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::NonZeroU32,
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 pub type App = Arc<Application>;
@@ -222,6 +226,23 @@ pub async fn configure(
     app.repo.configure(&s)?;
     Ok(StatusCode::NO_CONTENT)
 }
+pub async fn test_channel(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Error> {
+    let mut settings = app.repo.settings()?;
+    settings.channels.retain(|c| c.id == id);
+    let channel = settings
+        .channels
+        .first_mut()
+        .ok_or_else(|| Error::Invalid("频道尚未保存".into()))?;
+    // An explicit connection test may probe a disabled channel without changing its saved state.
+    channel.enabled = true;
+    settings.telegram = true;
+    (app.connect)(settings)?.search("").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn test(State(app): State<App>, Path(kind): Path<String>) -> Result<Json<Value>, Error> {
     let remote = app.remote()?;
     let warnings = match kind.as_str() {
@@ -269,11 +290,22 @@ pub async fn season(
 ) -> Result<Json<Season>, Error> {
     Ok(Json(app.remote()?.season(id, num).await?))
 }
+#[derive(Deserialize)]
+pub struct Search {
+    #[serde(flatten)]
+    keyword: Keyword,
+    channel: Option<String>,
+    before: Option<u64>,
+}
 pub async fn search(
     State(app): State<App>,
-    Query(q): Query<Keyword>,
+    Query(q): Query<Search>,
 ) -> Result<Json<Results>, Error> {
-    Ok(Json(app.remote()?.search(q.value()?).await?))
+    Ok(Json(
+        app.remote()?
+            .search_page(q.keyword.value()?, q.channel.as_deref(), q.before)
+            .await?,
+    ))
 }
 #[derive(Deserialize)]
 pub struct Folder {
@@ -285,37 +317,71 @@ pub async fn directory(
 ) -> Result<Json<Directory>, Error> {
     Ok(Json(app.remote()?.directory(&q.path).await?))
 }
+#[derive(Deserialize)]
+pub struct Browse {
+    #[serde(flatten)]
+    link: Link,
+    folder: String,
+    page: NonZeroU32,
+}
 pub async fn files(
     State(app): State<App>,
-    Json(link): Json<Link>,
-) -> Result<Json<Vec<File>>, Error> {
-    Ok(Json(app.remote()?.resolve(&link).await?.files))
+    Json(input): Json<Browse>,
+) -> Result<Json<FilePage>, Error> {
+    let remote = app.remote()?;
+    let share = remote.open_share(&input.link).await?;
+    Ok(Json(
+        remote.share_page(&share, &input.folder, input.page).await?,
+    ))
+}
+#[derive(Deserialize)]
+struct Selection {
+    fid: String,
+    folder: String,
+    page: NonZeroU32,
 }
 #[derive(Deserialize)]
 pub struct Manual {
     link: Link,
     directory: String,
-    ids: Vec<String>,
+    files: Vec<Selection>,
 }
 pub async fn transfer(
     State(app): State<App>,
     Json(input): Json<Manual>,
 ) -> Result<Json<Value>, Error> {
-    if input.ids.is_empty() {
+    if input.files.is_empty() {
         return Err(Error::Invalid("请选择文件".into()));
+    }
+    let mut pages = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for file in &input.files {
+        if !seen.insert(&file.fid) {
+            return Err(Error::Invalid("请勿重复选择文件".into()));
+        }
+        pages
+            .entry((&file.folder, file.page))
+            .or_insert_with(HashSet::new)
+            .insert(&file.fid);
     }
     let _worker = app.checks.lock().await;
     let remote = app.remote()?;
     let dest = remote.directory(&input.directory).await?;
-    let shared = remote.resolve(&input.link).await?;
-    let files: Vec<_> = shared
-        .files
-        .iter()
-        .filter(|f| input.ids.contains(&f.fid))
-        .collect();
-    if files.len() != input.ids.len() {
+    let mut shared = remote.open_share(&input.link).await?;
+    // Read fresh transfer tokens only from the pages containing selected files.
+    for ((folder, page), ids) in pages {
+        let listing = remote.share_page(&shared, folder, page).await?;
+        shared.files.extend(
+            listing
+                .files
+                .into_iter()
+                .filter(|f| !f.dir && ids.contains(&f.fid)),
+        );
+    }
+    if shared.files.len() != input.files.len() {
         return Err(Error::Invalid("分享已变化，请重新选择文件".into()));
     }
+    let files: Vec<_> = shared.files.iter().collect();
     let outcomes = remote.transfer(&shared, &files, &dest.fid).await?;
     let saved = outcomes
         .iter()

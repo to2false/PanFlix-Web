@@ -1,10 +1,10 @@
 use super::external::{Clients, response};
-use crate::biz::{Directory, Drive, Error, File, Link, Shared, TransferOutcome};
+use crate::biz::{Directory, Drive, Error, File, FilePage, Link, Shared, TransferOutcome};
 use async_trait::async_trait;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 #[derive(Deserialize)]
 struct Reply {
@@ -12,6 +12,8 @@ struct Reply {
     data: Option<Value>,
     metadata: Option<Value>,
 }
+
+const PAGE_SIZE: u64 = 50;
 
 impl Clients {
     fn quark(&self, method: Method, path: &str) -> RequestBuilder {
@@ -43,11 +45,13 @@ impl Clients {
             code => Err(Error::External(format!("{stage} · 夸克错误码 {code}"))),
         }
     }
-    async fn list_files(
+    async fn file_page(
         &self,
         folder: &str,
         share: Option<(&str, &str)>,
-    ) -> Result<Vec<File>, Error> {
+        index: u32,
+        offset: u64,
+    ) -> Result<FilePage, Error> {
         #[derive(Deserialize)]
         struct Page {
             list: Vec<File>,
@@ -57,37 +61,52 @@ impl Clients {
         } else {
             ("file/sort", "读取夸克目录失败")
         };
+        let mut req = self
+            .quark(Method::GET, path)
+            .query(&[
+                ("pdir_fid", folder),
+                ("_size", &PAGE_SIZE.to_string()),
+                ("_fetch_total", "1"),
+                ("_sort", "file_type:asc,updated_at:desc"),
+                ("_fetch_sub_dirs", "0"),
+            ])
+            .query(&[("_page", index)]);
+        if let Some((id, token)) = share {
+            req = req.query(&[
+                ("pwd_id", id),
+                ("stoken", token),
+                ("force", "0"),
+                ("_fetch_banner", "0"),
+            ]);
+        }
+        let reply = self.call(req, stage).await?;
+        let total = reply.metadata.and_then(|v| v["_total"].as_u64());
+        let page: Page = serde_json::from_value(reply.data.unwrap_or_default())
+            .map_err(|_| Error::External(format!("{stage} · 缺少文件列表")))?;
+        let count = page.list.len();
+        let has_more = total.map_or(count as u64 >= PAGE_SIZE, |n| offset + (count as u64) < n);
+        if has_more && count == 0 {
+            return Err(Error::External(format!("{stage} · 分页不完整")));
+        }
+        Ok(FilePage {
+            files: page.list,
+            has_more,
+        })
+    }
+
+    async fn list_files(
+        &self,
+        folder: &str,
+        share: Option<(&str, &str)>,
+    ) -> Result<Vec<File>, Error> {
         let mut files = Vec::new();
         for index in 1u32.. {
-            let mut req = self
-                .quark(Method::GET, path)
-                .query(&[
-                    ("pdir_fid", folder),
-                    ("_size", "50"),
-                    ("_fetch_total", "1"),
-                    ("_sort", "file_type:asc,updated_at:desc"),
-                    ("_fetch_sub_dirs", "0"),
-                ])
-                .query(&[("_page", index)]);
-            if let Some((id, token)) = share {
-                req = req.query(&[
-                    ("pwd_id", id),
-                    ("stoken", token),
-                    ("force", "0"),
-                    ("_fetch_banner", "0"),
-                ]);
-            }
-            let reply = self.call(req, stage).await?;
-            let total = reply.metadata.and_then(|v| v["_total"].as_u64());
-            let page: Page = serde_json::from_value(reply.data.unwrap_or_default())
-                .map_err(|_| Error::External(format!("{stage} · 缺少文件列表")))?;
-            let count = page.list.len();
-            files.extend(page.list);
-            if total.map_or(count < 50, |n| files.len() as u64 >= n) {
+            let page = self
+                .file_page(folder, share, index, files.len() as u64)
+                .await?;
+            files.extend(page.files);
+            if !page.has_more {
                 break;
-            }
-            if count == 0 {
-                return Err(Error::External(format!("{stage} · 分页不完整")));
             }
         }
         Ok(files)
@@ -113,7 +132,7 @@ impl Drive for Clients {
         let files = self.list_files(&fid, None).await?;
         Ok(Directory { fid, files })
     }
-    async fn resolve(&self, link: &Link) -> Result<Shared, Error> {
+    async fn open_share(&self, link: &Link) -> Result<Shared, Error> {
         let id = link
             .share_url
             .strip_prefix("https://pan.quark.cn/s/")
@@ -134,23 +153,43 @@ impl Drive for Clients {
             .and_then(|v| v["stoken"].as_str().map(str::to_owned))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::External("夸克分享缺少访问令牌".into()))?;
+        Ok(Shared {
+            id: id.into(),
+            token,
+            files: vec![],
+        })
+    }
+    async fn share_page(
+        &self,
+        share: &Shared,
+        folder: &str,
+        page: NonZeroU32,
+    ) -> Result<FilePage, Error> {
+        self.file_page(
+            folder,
+            Some((&share.id, &share.token)),
+            page.get(),
+            u64::from(page.get() - 1) * PAGE_SIZE,
+        )
+        .await
+    }
+    async fn resolve(&self, link: &Link) -> Result<Shared, Error> {
+        let mut share = self.open_share(link).await?;
         let mut folders = std::collections::VecDeque::from([("0".to_string(), "/".to_string())]);
-        let mut files = vec![];
         while let Some((fid, path)) = folders.pop_front() {
-            for mut file in self.list_files(&fid, Some((id, &token))).await? {
+            for mut file in self
+                .list_files(&fid, Some((&share.id, &share.token)))
+                .await?
+            {
                 if file.dir {
                     folders.push_back((file.fid, format!("{path}{}/", file.name)));
                 } else {
                     file.path = path.clone();
-                    files.push(file)
+                    share.files.push(file)
                 }
             }
         }
-        Ok(Shared {
-            id: id.into(),
-            token,
-            files,
-        })
+        Ok(share)
     }
     async fn transfer(
         &self,

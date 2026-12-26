@@ -2,7 +2,7 @@ use super::external::{Clients, response};
 use crate::biz::{Error, Link, Resource, Results, SearchSource};
 use async_trait::async_trait;
 use regex::Regex;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use std::{collections::HashSet, sync::LazyLock};
 
 static SHARE: LazyLock<Regex> = LazyLock::new(|| {
@@ -12,7 +12,35 @@ static SHARE: LazyLock<Regex> = LazyLock::new(|| {
 static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:提取码|密码|访问码)\s*[:：]?\s*([A-Za-z0-9]{4,8})").unwrap());
 
-fn parse(body: &str, channel: &str, resources: &mut Vec<Resource>) -> Result<Option<u64>, Error> {
+static TITLE_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:资源)?(?:名称|标题)\s*[:：]\s*").unwrap());
+
+fn message_text(node: ElementRef<'_>) -> String {
+    // Telegram wraps individual search hits in inline elements. Only <br> breaks a line.
+    let mut text = String::new();
+    for child in node.descendants() {
+        match child.value() {
+            Node::Text(t) => text.push_str(t),
+            Node::Element(el) if el.name() == "br" => text.push('\n'),
+            _ => {}
+        }
+    }
+    TITLE_PREFIX.replace(text.trim(), "").into_owned()
+}
+
+fn normalized(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn parse(
+    body: &str,
+    channel: &str,
+    keyword: &str,
+    resources: &mut Vec<Resource>,
+) -> Result<Option<u64>, Error> {
     let doc = Html::parse_document(body);
     let message = Selector::parse(".tgme_widget_message[data-post]").unwrap();
     let text = Selector::parse(".tgme_widget_message_text").unwrap();
@@ -48,11 +76,19 @@ fn parse(body: &str, channel: &str, resources: &mut Vec<Resource>) -> Result<Opt
         let Some(node) = msg.select(&text).next() else {
             continue;
         };
-        let description = node.text().collect::<Vec<_>>().join("\n");
+        let description = message_text(node);
+        if !keyword.is_empty()
+            && !description
+                .lines()
+                .any(|line| normalized(line).contains(keyword))
+        {
+            continue;
+        }
         let title = description
             .lines()
-            .find(|l| !l.trim().is_empty())
+            .next()
             .unwrap_or("")
+            .trim()
             .chars()
             .take(80)
             .collect::<String>();
@@ -89,52 +125,80 @@ fn parse(body: &str, channel: &str, resources: &mut Vec<Resource>) -> Result<Opt
 #[async_trait]
 impl SearchSource for Clients {
     async fn search(&self, keyword: &str) -> Result<Results, Error> {
+        self.telegram_results(keyword, None, None, true).await
+    }
+    async fn search_page(
+        &self,
+        keyword: &str,
+        channel: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<Results, Error> {
+        if before.is_some() && channel.is_none() {
+            return Err(Error::Invalid("翻页需指定频道".into()));
+        }
+        self.telegram_results(keyword, channel, before, false).await
+    }
+}
+
+impl Clients {
+    async fn telegram_results(
+        &self,
+        keyword: &str,
+        selected: Option<&str>,
+        cursor: Option<u64>,
+        all_pages: bool,
+    ) -> Result<Results, Error> {
         if !self.settings.telegram {
             return Err(Error::External("Telegram 搜索已关闭".into()));
         }
         if self.settings.channels.is_empty() {
             return Err(Error::External("尚未配置 Telegram 频道".into()));
         }
+        if !self.settings.channels.iter().any(|c| c.enabled) {
+            return Err(Error::External("尚未启用任何 Telegram 频道".into()));
+        }
+        if selected.is_some_and(|id| {
+            !self
+                .settings
+                .channels
+                .iter()
+                .any(|c| c.enabled && c.id == id)
+        }) {
+            return Err(Error::Invalid("频道未配置或已停用".into()));
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut completed = Vec::new();
+        for (index, config) in self.settings.channels.iter().enumerate() {
+            if !config.enabled || selected.is_some_and(|id| id != config.id) {
+                continue;
+            }
+            let search = search_channel(
+                self.telegram.clone(),
+                format!("{}/{}", self.telegram_url, config.id),
+                config.id.clone(),
+                keyword.to_owned(),
+                cursor,
+                all_pages,
+            );
+            if keyword.is_empty() || selected.is_some() {
+                completed.push((index, search.await));
+            } else {
+                tasks.spawn(async move { (index, search.await) });
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            completed.push(result.map_err(|_| Error::External("Telegram 搜索任务异常".into()))?);
+        }
+
+        // Keep the original tie-breaker for equal timestamps and duplicate links.
+        completed.sort_unstable_by_key(|(index, _)| *index);
         let mut out = Results::default();
         let mut succeeded = false;
-        for channel in &self.settings.channels {
-            let mut before = None;
-            loop {
-                let mut request = self
-                    .telegram
-                    .get(format!("{}/{channel}", self.telegram_url));
-                if !keyword.is_empty() {
-                    request = request.query(&[("q", keyword)]);
-                }
-                if let Some(id) = before {
-                    request = request.query(&[("before", id)]);
-                }
-                let page = async {
-                    let html = response(request, "Telegram")
-                        .await?
-                        .text()
-                        .await
-                        .map_err(|_| Error::External("频道读取失败".into()))?;
-                    parse(&html, channel, &mut out.resources)
-                }
-                .await;
-                match page {
-                    Err(e) => {
-                        out.warnings.push(format!("@{channel} · {e}"));
-                        break;
-                    }
-                    Ok(next) => {
-                        succeeded = true;
-                        if keyword.is_empty()
-                            || next.is_none()
-                            || before.is_some() && next >= before
-                        {
-                            break;
-                        }
-                        before = next;
-                    }
-                }
-            }
+        for (_, (ok, result)) in completed {
+            succeeded |= ok;
+            out.resources.extend(result.resources);
+            out.warnings.extend(result.warnings);
+            out.next.extend(result.next);
         }
         if !succeeded {
             return Err(Error::External(out.warnings.join("；")));
@@ -146,4 +210,55 @@ impl SearchSource for Clients {
             .retain(|r| seen.insert(r.link.share_url.clone()));
         Ok(out)
     }
+}
+
+async fn search_channel(
+    client: reqwest::Client,
+    url: String,
+    channel: String,
+    keyword: String,
+    cursor: Option<u64>,
+    all_pages: bool,
+) -> (bool, Results) {
+    let needle = normalized(&keyword);
+    let mut out = Results::default();
+    let mut succeeded = false;
+    let mut before = cursor;
+    loop {
+        let mut request = client.get(&url);
+        if !keyword.is_empty() {
+            request = request.query(&[("q", &keyword)]);
+        }
+        if let Some(id) = before {
+            request = request.query(&[("before", id)]);
+        }
+        let page = async {
+            let html = response(request, "Telegram")
+                .await?
+                .text()
+                .await
+                .map_err(|_| Error::External("频道读取失败".into()))?;
+            parse(&html, &channel, &needle, &mut out.resources)
+        }
+        .await;
+        match page {
+            Err(e) => {
+                out.warnings.push(format!("@{channel} · {e}"));
+                break;
+            }
+            Ok(next) => {
+                succeeded = true;
+                let Some(id) = next else { break };
+                if keyword.is_empty() || before.is_some_and(|prev| id >= prev) {
+                    break;
+                }
+                if !all_pages {
+                    out.next.insert(channel, id);
+                    break;
+                }
+                before = Some(id);
+            }
+        }
+    }
+    (succeeded, out)
 }

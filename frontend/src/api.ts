@@ -1,10 +1,15 @@
+export interface Channel {
+  id: string
+  name: string
+  enabled: boolean
+}
 export interface Settings {
   has_tmdb: boolean
   has_cookie: boolean
   has_proxy: boolean
   interval_minutes: number
   telegram: boolean
-  channels: string[]
+  channels: Channel[]
   directory: string
   filter: string
   template: string
@@ -97,6 +102,7 @@ export interface Resource {
   share_code: string
 }
 export interface DriveFile {
+  size?: number
   fid: string
   file_name: string
   path: string

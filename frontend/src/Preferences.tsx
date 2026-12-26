@@ -1,6 +1,10 @@
+import { useState } from 'react'
 import { Button, Checkbox, Form, Input, InputNumber, Switch, Tabs, Tag, Steps } from 'antd'
 import {
+  ArrowLeftOutlined,
   CloudOutlined,
+  ControlOutlined,
+  RightOutlined,
   LinkOutlined,
   SaveOutlined,
   SendOutlined,
@@ -8,7 +12,8 @@ import {
   VideoCameraOutlined,
 } from '@ant-design/icons'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
-import { api, lines, type Settings } from './api'
+import { Channels } from './Channels'
+import { api, type Settings } from './api'
 import { DirectoryInput, Heading, useAction } from './ui'
 
 export function Rules({ disabled = false }: { disabled?: boolean }) {
@@ -35,7 +40,7 @@ export function Rules({ disabled = false }: { disabled?: boolean }) {
 
 type Secret = 'tmdb' | 'proxy' | 'cookie'
 const secrets: Secret[] = ['tmdb', 'proxy', 'cookie']
-type Config = Omit<Settings, 'channels'> & { channels: string } & Record<Secret, string> &
+type Config = Settings & Record<Secret, string> &
   Partial<Record<`clear_${Secret}`, boolean>>
 
 export function setupServices(s: Settings) {
@@ -43,8 +48,8 @@ export function setupServices(s: Settings) {
     {
       name: 'Telegram',
       section: 1,
-      ready: s.telegram && s.channels.length > 0,
-      hint: '启用公开频道搜索，添加至少一个提供夸克分享的频道。',
+      ready: s.telegram && s.channels.some((c) => c.enabled),
+      hint: '启用公开频道搜索，添加并启用至少一个提供夸克分享的频道。',
     },
     {
       name: '夸克网盘',
@@ -88,14 +93,27 @@ function SecretInput({
 }
 
 export function Preferences({ settings: s, reload }: { settings: Settings; reload: () => void }) {
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
+  const [section, setSection] = useState(params.get('section') || '0')
+  const [managing, setManaging] = useState(params.has('channels'))
   const [form] = Form.useForm<Config>()
+  const channels = Form.useWatch('channels', form) ?? s.channels
+  const telegram = Form.useWatch('telegram', form) ?? s.telegram
   const { busy, run, message } = useAction()
-  const services = setupServices(s)
+  const [telegramService, quarkService] = setupServices(s)
+  const services = [quarkService, telegramService]
   const next = services.findIndex((service) => !service.ready)
   const setup = params.has('setup')
+  const expanded = setup || managing
+  const summary = (
+    <p>
+      {channels.length} 个频道 · 已启用 {channels.filter((c) => c.enabled).length} 个 ·{' '}
+      {s.has_proxy ? '已配置代理' : '未配置代理'}
+    </p>
+  )
   if (setup && next === -1) return <Navigate to="/" replace />
   const current = setup ? services[next] : undefined
+  const showChannels = setup ? current === telegramService : section === '1' && managing
   const test = (type: string) =>
     !setup && (
       <Button
@@ -134,38 +152,57 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
       ),
     },
     {
-      label: services[0].name,
-      icon: <SendOutlined />,
-      title: '公开频道搜索',
-      status: status(services[0].ready),
+      label: '搜索源',
+      icon: <ControlOutlined />,
+      title: '',
       content: (
         <>
-          <Form.Item
-            name="telegram"
-            label="启用公开频道搜索"
-            valuePropName="checked"
-            rules={setup ? [{ type: 'enum', enum: [true], message: '请启用公开频道搜索' }] : []}
-          >
-            <Switch />
-          </Form.Item>
-          <Form.Item
-            name="channels"
-            label="频道列表"
-            rules={setup ? [{ required: true, whitespace: true, message: '请填写至少一个频道' }] : []}
-            extra="每行填写一个公开用户名或链接，删除对应行即可移除。"
-          >
-            <Input.TextArea rows={5} placeholder="@channel" />
-          </Form.Item>
-          <SecretInput label="代理地址（HTTP 或 SOCKS5）" field="proxy" stored={s.has_proxy} />
-          {test('telegram')}
+          <div className={expanded ? 'source-header' : 'source-card'}>
+            <div className="flex">
+              {managing && !setup ? (
+                <Button type="text" aria-label="返回搜索源" icon={<ArrowLeftOutlined />} onClick={() => setManaging(false)} />
+              ) : (
+                <SendOutlined className="telegram-symbol" />
+              )}
+              <div className="source-info">
+                <h2>Telegram</h2>
+                {expanded ? summary : <p>公开频道实时搜索</p>}
+              </div>
+              <Form.Item
+                name="telegram"
+                valuePropName="checked"
+                rules={setup ? [{ type: 'enum', enum: [true], message: '请启用公开频道搜索' }] : []}
+              >
+                <Switch aria-label="启用 Telegram 搜索" />
+              </Form.Item>
+            </div>
+            {!expanded && (
+              <div className="spread source-summary">
+                {summary}
+                <div className="actions">
+                  {test('telegram')}
+                  <Button type="primary" onClick={() => setManaging(true)}>
+                    管理频道 <RightOutlined />
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+          {!telegram && <p>Telegram 搜索已关闭，已选频道将保留。</p>}
+          <div hidden={!expanded}>
+            <Form.Item name="channels">
+              <Channels setup={setup} />
+            </Form.Item>
+            <SecretInput label="代理地址（HTTP 或 SOCKS5）" field="proxy" stored={s.has_proxy} />
+          </div>
         </>
       ),
     },
     {
-      label: services[1].name,
+      label: quarkService.name,
       icon: <CloudOutlined />,
       title: '网盘连接',
-      status: status(services[1].ready),
+      status: status(quarkService.ready),
       content: (
         <>
           <SecretInput label="夸克 Cookie" field="cookie" stored={s.has_cookie} required={setup} />
@@ -201,7 +238,7 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
           <Link className="back" to="/">
             返回追番
           </Link>
-          <Heading title="配置自动追番" note="完成后回到片库，核对保存目录和起始集数，再启用订阅。" />
+          <Heading title="配置自动追番" note="完成后回到片库，核对保存目录和待更新集数，再启用订阅。" />
           <Steps
             current={next}
             responsive={false}
@@ -216,17 +253,20 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
         <Heading title="设置" note="设置保存后生效，测试连接使用已保存的配置。" />
       )}
       <Form
-        className="panel settings"
+        className={'panel settings' + (showChannels ? ' managing' : '')}
         layout="vertical"
         form={form}
-        initialValues={{ ...s, channels: s.channels.join('\n') }}
+        initialValues={s}
         onFinish={() =>
           run(async () => {
             const data: Config = form.getFieldsValue(true)
             const { channels, telegram, filter, template, directory, interval_minutes, tmdb, cookie, proxy } =
               data
+            if (current === telegramService && !channels.some((c) => c.enabled)) {
+              throw new Error('请至少启用一个频道')
+            }
             await api('settings', 'PUT', {
-              channels: lines(channels),
+              channels,
               telegram,
               filter,
               template,
@@ -237,6 +277,9 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
               proxy: proxy || '',
               clear: secrets.filter((key) => data[`clear_${key}`]),
             })
+            if (!setup) {
+              setParams(showChannels ? { section, channels: '1' } : { section }, { replace: true })
+            }
             message.success('配置已保存')
             reload()
           })
@@ -249,7 +292,8 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
           </>
         ) : (
           <Tabs
-            defaultActiveKey={params.get('section') || '0'}
+            activeKey={section}
+            onChange={setSection}
             items={panels.map((tab, i) => ({
               key: String(i),
               label: tab.label,
@@ -257,10 +301,12 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
               forceRender: true,
               children: (
                 <div className="pref-body">
-                  <div className="flex">
-                    <h2>{tab.title}</h2>
-                    {tab.status}
-                  </div>
+                  {tab.title && (
+                    <div className="flex">
+                      <h2>{tab.title}</h2>
+                      {tab.status}
+                    </div>
+                  )}
                   {tab.content}
                 </div>
               ),

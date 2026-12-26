@@ -5,13 +5,42 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 #[derive(Clone, Deserialize, Serialize)]
+pub struct Channel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub enabled: bool,
+}
+
+fn deserialize_channels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Channel>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(String),
+        Channel(Channel),
+    }
+    Ok(Vec::<Entry>::deserialize(d)?
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Legacy(id) => Channel {
+                id,
+                name: String::new(),
+                enabled: true,
+            },
+            Entry::Channel(channel) => channel,
+        })
+        .collect())
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub tmdb: String,
     pub cookie: String,
     pub proxy: String,
     pub telegram: bool,
-    pub channels: Vec<String>,
+    #[serde(deserialize_with = "deserialize_channels")]
+    pub channels: Vec<Channel>,
     pub directory: String,
     pub interval_minutes: NonZeroU32,
     pub filter: String,
@@ -42,23 +71,26 @@ impl Settings {
             return Err(Error::Invalid("默认目录须以 / 开头".into()));
         }
         for channel in &mut self.channels {
-            *channel = channel
+            channel.name = channel.name.trim().to_string();
+            channel.id = channel
+                .id
                 .trim()
                 .trim_end_matches('/')
                 .trim_start_matches("https://t.me/")
                 .trim_start_matches("s/")
                 .trim_start_matches('@')
                 .to_ascii_lowercase();
-            if channel.is_empty()
+            if channel.id.is_empty()
                 || !channel
+                    .id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
                 return Err(Error::Invalid("频道请填写公开用户名或 t.me 链接".into()));
             }
         }
-        self.channels.sort();
-        self.channels.dedup();
+        self.channels.sort_by(|a, b| a.id.cmp(&b.id));
+        self.channels.dedup_by(|a, b| a.id == b.id);
         if !self.proxy.is_empty()
             && !url::Url::parse(&self.proxy).is_ok_and(|u| {
                 u.host().is_some() && matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h")
@@ -120,6 +152,7 @@ pub struct Resource {
 pub struct Results {
     pub resources: Vec<Resource>,
     pub warnings: Vec<String>,
+    pub next: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +161,8 @@ pub struct File {
     #[serde(rename = "file_name")]
     pub name: String,
     pub dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     #[serde(default)]
     pub path: String,
     #[serde(default, skip_serializing)]
@@ -137,6 +172,11 @@ pub struct File {
 pub struct Directory {
     pub fid: String,
     pub files: Vec<File>,
+}
+#[derive(Serialize)]
+pub struct FilePage {
+    pub files: Vec<File>,
+    pub has_more: bool,
 }
 pub struct Shared {
     pub id: String,
@@ -158,10 +198,23 @@ pub trait Metadata: Send + Sync {
 #[async_trait]
 pub trait SearchSource: Send + Sync {
     async fn search(&self, keyword: &str) -> Result<Results, Error>;
+    async fn search_page(
+        &self,
+        keyword: &str,
+        channel: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<Results, Error>;
 }
 #[async_trait]
 pub trait Drive: Send + Sync {
     async fn directory(&self, path: &str) -> Result<Directory, Error>;
+    async fn open_share(&self, link: &Link) -> Result<Shared, Error>;
+    async fn share_page(
+        &self,
+        share: &Shared,
+        folder: &str,
+        page: NonZeroU32,
+    ) -> Result<FilePage, Error>;
     async fn resolve(&self, link: &Link) -> Result<Shared, Error>;
     async fn transfer(
         &self,
