@@ -1,10 +1,9 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { Button, Checkbox, Collapse, Form, Input, InputNumber, Steps, Switch, Tag } from 'antd'
 import { ArrowLeftOutlined, SaveOutlined, SearchOutlined } from '@ant-design/icons'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   api,
-  directory,
   type Entry,
   type Season,
   type SeasonInfo,
@@ -16,6 +15,7 @@ import {
 import { DirectoryInput, Heading, Poster, useAction } from './ui'
 import { Rules, setupServices } from './Preferences'
 import { TaskView } from './History'
+import { Schedule } from './Schedule'
 
 const required = [{ required: true, message: '请填写此项' }]
 
@@ -91,16 +91,14 @@ function Discover({ choose }: { choose: (show: Show, season: SeasonInfo) => Prom
   )
 }
 
-export function Editor({ settings, item }: { settings: Settings; item?: Entry }) {
+export function Editor({ settings, item, onSaved }: { settings: Settings; item?: Entry; onSaved?: () => Promise<void> }) {
   const navigate = useNavigate()
-  const [form] = Form.useForm<Subscription>()
+  const [form] = Form.useForm<Subscription & { timed: boolean; retry: boolean }>()
   const defaults = Form.useWatch('use_defaults', form)
   const [poster, setPoster] = useState(item?.poster ?? null)
   const [season, setSeason] = useState<Season>()
   const [step, setStep] = useState(item ? 1 : 0)
   const [test, setTest] = useState<Task>()
-  const [hint, setHint] = useState('')
-  const suggested = useRef(false)
   const { run, busy, message } = useAction()
   const missing = setupServices(settings)
     .filter((service) => !service.ready)
@@ -111,94 +109,67 @@ export function Editor({ settings, item }: { settings: Settings; item?: Entry })
   const initial = {
     season: 1,
     enabled: ready,
-    start: ready ? undefined : 1,
     use_defaults: true,
     directory: settings.directory,
     filter: settings.filter,
     template: settings.template,
     ...item,
+    timed: !!item?.window,
+    retry: !item?.window || item.window.retry_minutes != null,
+    window: {
+      days: [7], start: '18:00', end: '20:00', interval_minutes: 5,
+      ...item?.window,
+      retry_minutes: item?.window?.retry_minutes ?? 60,
+    },
   }
   const subscription = () => {
-    const values = form.getFieldsValue()
+    const { timed, retry, window, ...values } = form.getFieldsValue()
     return {
       ...values,
+      window: timed && window ? { ...window, retry_minutes: retry ? window.retry_minutes : null } : null,
       keyword: addOnly ? values.title : values.keyword,
       poster,
-      start: values.start || null,
+      start: item?.start ?? 1,
       interval_minutes: values.interval_minutes || null,
       filter: values.use_defaults ? settings.filter : values.filter || '',
       template: values.use_defaults ? settings.template : values.template,
     }
   }
-  async function suggest(guide?: Season) {
-    const sub = subscription()
-    if (!settings.has_cookie || sub.start || !sub.tmdb_id || !sub.directory || sub.season == null) return
-    const dir = await directory(sub.directory)
-    if (dir.files.length) {
-      setHint('目录已有文件，请手动指定起始集数。')
-      return
-    }
-    const data = guide ?? (await api<Season>('shows/' + sub.tmdb_id + '/' + sub.season))
-    const result = await api<{ suggested_start: number | null }>('preview', 'POST', {
-      subscription: sub,
-      episodes: data.episodes,
-      ended: false,
-      directory_files: [],
-    })
-    const now = subscription()
-    if (
-      !result.suggested_start ||
-      now.start ||
-      now.directory !== sub.directory ||
-      now.tmdb_id !== sub.tmdb_id ||
-      now.season !== sub.season
-    )
-      return
-    form.setFieldValue('start', result.suggested_start)
-    suggested.current = true
-    setHint('空目录，已建议最新播出的集数，可手动修改。')
-  }
   async function choose(show: Show, s: SeasonInfo) {
     const data = addOnly ? undefined : await api<Season>('shows/' + show.id + '/' + s.season_number)
     if (form.getFieldValue('tmdb_id') !== show.id || form.getFieldValue('season') !== s.season_number) {
-      form.setFieldsValue({ start: ready ? undefined : 1, directory: settings.directory })
-      suggested.current = false
+      form.setFieldValue('directory', settings.directory)
     }
     form.setFieldsValue({ title: show.name, tmdb_id: show.id, keyword: show.name, season: s.season_number })
     setSeason(data)
     setPoster(show.poster_path)
     setTest(undefined)
-    setHint('')
     setStep(1)
-    if (ready) await suggest(data)
   }
   function changed(change: Partial<Subscription>) {
     setTest(undefined)
-    setHint('')
-    if ('start' in change) suggested.current = false
     if ('season' in change || 'tmdb_id' in change) {
       setSeason(undefined)
       setPoster(null)
-    }
-    if (suggested.current && ('directory' in change || 'season' in change || 'tmdb_id' in change)) {
-      form.setFieldValue('start', undefined)
-      suggested.current = false
     }
     if (change.use_defaults) form.setFieldsValue({ filter: settings.filter, template: settings.template })
   }
   const live = () =>
     run(async () => {
       setTest(undefined)
-      await suggest()
       if (!(await form.validateFields().catch(() => false))) return
       setTest(await api<Task>('preview/live', 'POST', subscription()))
     })
   return (
     <>
-      <Link className="back" to="/">
-        <ArrowLeftOutlined /> 返回追番
-      </Link>
-      <Heading title={item ? '编辑追番' : '添加追番'} />
+      {!onSaved && (
+        <>
+          <Link className="back" to="/">
+            <ArrowLeftOutlined /> 返回追番
+          </Link>
+          <Heading title={item ? '编辑追番' : '添加追番'} />
+        </>
+      )}
       <Steps
         className="steps"
         current={step}
@@ -248,7 +219,8 @@ export function Editor({ settings, item }: { settings: Settings; item?: Entry })
                   subscription(),
                 )
                 message.success(addOnly ? '已加入片库，自动追番已暂停' : '订阅已保存')
-                navigate('/')
+                if (onSaved) await onSaved()
+                else navigate('/')
               })
             }
           >
@@ -272,24 +244,13 @@ export function Editor({ settings, item }: { settings: Settings; item?: Entry })
             <Form.Item
               hidden={addOnly}
               label="夸克保存目录"
+              extra="从本季最高已存集数往后追，不补旧集。空目录只保存最新已播集。"
               name="directory"
               rules={[{ required: true, pattern: /^\//, message: '目录需以 / 开头' }]}
             >
-              {settings.has_cookie ? <DirectoryInput onPick={() => run(() => suggest())} /> : <Input />}
+              {settings.has_cookie ? <DirectoryInput /> : <Input />}
             </Form.Item>
-            <div className={addOnly ? undefined : 'pair'}>
-              <Form.Item name="start" label="起始集数" extra={hint} rules={required}>
-                <InputNumber min={1} max={4294967295} precision={0} />
-              </Form.Item>
-              <Form.Item hidden={addOnly} name="interval_minutes" label="检查间隔（分钟）">
-                <InputNumber
-                  min={1}
-                  max={4294967295}
-                  precision={0}
-                  placeholder={'跟随全局 · ' + settings.interval_minutes}
-                />
-              </Form.Item>
-            </div>
+            {!addOnly && <Schedule interval={settings.interval_minutes} />}
             <Form.Item hidden={addOnly} name="use_defaults" valuePropName="checked">
               <Checkbox>跟随全局过滤与命名规则</Checkbox>
             </Form.Item>
@@ -316,7 +277,7 @@ export function Editor({ settings, item }: { settings: Settings; item?: Entry })
                 <h2>匹配预览</h2>
                 <Tag>只读</Tag>
               </div>
-              <p>根据 TMDB 播出记录和网盘目录检查缺集。预览不会写入网盘。</p>
+              <p>根据 TMDB 播出记录和网盘目录检查新集。预览不会写入网盘。</p>
               <Button onClick={live} disabled={busy} icon={<SearchOutlined />}>
                 在线测试匹配
               </Button>

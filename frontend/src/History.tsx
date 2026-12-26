@@ -19,9 +19,15 @@ export function TaskView({ task: t }: { task: Task }) {
             已播至 {p.latest ? 'E' + p.latest : '暂无'} ·{' '}
             {t.searched == null ? '未发起搜索' : '搜索结果 ' + t.searched + ' 条'}
           </p>
-          <p>检查前 {numbers(t.before)}</p>
-          <p>检查后 {numbers(Object.keys(p.files))}</p>
-          <p>待补 {numbers(p.missing)}</p>
+          {t.trigger === '预览' ? (
+            <p>{t.before.length ? '已存至 E' + t.before.at(-1) : '目录为空'}</p>
+          ) : (
+            <>
+              <p>检查前 {numbers(t.before)}</p>
+              <p>检查后 {numbers(Object.keys(p.files))}</p>
+            </>
+          )}
+          <p>待更新 {numbers(p.missing)}</p>
         </div>
       )}
       {t.matches.map((m, i) => (

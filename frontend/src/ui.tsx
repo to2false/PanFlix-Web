@@ -9,7 +9,7 @@ import {
 } from '@ant-design/icons'
 import { api, posterUrl, type DriveFile } from './api'
 
-export function useData<T>(path: string | null) {
+export function useData<T>(path: string | null, revision?: unknown) {
   const [value, set] = useState<T>()
   const [error, setError] = useState('')
   const [version, update] = useState(0)
@@ -28,14 +28,14 @@ export function useData<T>(path: string | null) {
     return () => {
       active = false
     }
-  }, [path, version])
+  }, [path, version, revision])
   const reload = () => update((n) => n + 1)
   const placeholder = error ? (
     <Alert type="error" showIcon title={error} action={<Button onClick={reload}>重试</Button>} />
   ) : (
     <Skeleton active />
   )
-  return { value, placeholder, reload }
+  return { value, placeholder, reload, setValue: set }
 }
 
 export function useAction() {
@@ -90,12 +90,10 @@ export function DirectoryInput({
   value,
   onChange,
   id,
-  onPick,
 }: {
   value?: string
   onChange?: (path: string) => void
   id?: string
-  onPick?: () => void
 }) {
   const [path, setPath] = useState('')
   const listing = useData<{ files: DriveFile[] }>(path ? 'directory?path=' + encodeURIComponent(path) : null)
@@ -117,7 +115,6 @@ export function DirectoryInput({
         onOk={() => {
           onChange?.(path)
           setPath('')
-          onPick?.()
         }}
       >
         <div className="flex path">

@@ -37,14 +37,24 @@ export interface Season {
   ended: boolean
 }
 export interface Progress {
+  scanned_at: string | null
+  recent: number[]
   season: Season
   latest: number | null
   next: string | null
-  files: Record<number, { name: string; source: string | null }>
+  files: Record<number, { name: string; source: string | null; size?: number }>
   missing: number[]
   complete: boolean
 }
+export interface CheckWindow {
+  days: number[]
+  start: string
+  end: string
+  interval_minutes: number
+  retry_minutes: number | null
+}
 export interface Subscription {
+  window: CheckWindow | null
   tmdb_id: number
   title: string
   poster: string | null
@@ -65,8 +75,9 @@ interface Summary {
   elapsed_ms: number
 }
 export interface Entry extends Subscription {
+  plan: { next_check: string; state: string } | null
   id: number
-  progress: (Pick<Progress, 'latest' | 'next' | 'complete'> & { saved: number; missing: number }) | null
+  progress: (Pick<Progress, 'latest' | 'next' | 'complete'> & { latest_saved: number | null; saved: number; missing: number }) | null
   last: Summary | null
 }
 interface Match {
@@ -80,6 +91,7 @@ interface Match {
   result: string
 }
 export interface EpisodeProgress {
+  searched: number | null
   progress: Progress
   matches: Match[]
   stale: boolean
@@ -118,14 +130,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   if (!res.ok) throw new Error((await res.text()) || '请求失败，请检查服务')
   return res.status === 204 ? (undefined as T) : res.json()
 }
-export const directory = (path: string) =>
-  api<{ files: DriveFile[] }>('directory?path=' + encodeURIComponent(path))
-export const lines = (text: string) =>
-  text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
 export const numbers = (ns: (string | number)[]) => ns.map((n) => 'E' + n).join('、') || '无'
-export const date = (s: string) => new Date(s).toLocaleString('zh-CN', { hour12: false })
+export const date = (s: string) => new Date(s).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
 export const title = (s: Subscription) => s.title + ' · 第 ' + s.season + ' 季'
 export const posterUrl = (path: string) => 'https://image.tmdb.org/t/p/w500' + path
