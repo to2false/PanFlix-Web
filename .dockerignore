@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!backend/
+!database/
+!frontend/
+!deploy/Dockerfile
+frontend/node_modules
+frontend/dist

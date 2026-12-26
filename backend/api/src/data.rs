@@ -1,0 +1,250 @@
+mod external;
+mod quark;
+mod telegram;
+mod tmdb_web;
+use crate::biz::{Entry, EpisodeProgress, Error, Repository, Settings, Subscription, Task};
+pub use external::Clients;
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, params};
+use std::path::PathBuf;
+
+pub struct Store(PathBuf);
+
+impl Store {
+    pub fn open(path: PathBuf) -> Result<Self, Error> {
+        let store = Self(path);
+        store.with_connection(|db| {
+            db.execute_batch(include_str!(
+                "../../../database/migrations/001_subscriptions.sql"
+            ))?;
+            if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../../../database/migrations/002_sync.sql"))?;
+                tx.commit()?;
+            }
+            Ok(())
+        })?;
+        Ok(store)
+    }
+
+    fn with_connection<T>(
+        &self,
+        run: impl FnOnce(&mut Connection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut db = Connection::open(&self.0)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        let result = run(&mut db);
+        db.close().map_err(|(_, cause)| cause)?;
+        result
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(cause: rusqlite::Error) -> Self {
+        if cause
+            .sqlite_error()
+            .is_some_and(|e| e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+        {
+            return Error::Duplicate;
+        }
+        eprintln!("SQLite: {cause}");
+        Error::Storage
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(s: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+fn encode(value: &impl serde::Serialize) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|_| Error::Storage)
+}
+
+impl Repository for Store {
+    fn settings(&self) -> Result<Settings, Error> {
+        self.with_connection(|db| {
+            Ok(db
+                .query_row("SELECT body FROM settings WHERE id=1", [], |row| {
+                    decode(row.get(0)?)
+                })
+                .optional()?
+                .unwrap_or_default())
+        })
+    }
+    fn configure(&self, s: &Settings) -> Result<(), Error> {
+        self.with_connection(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO settings(id,body) VALUES(1,?)",
+                [encode(s)?],
+            )?;
+            Ok(())
+        })
+    }
+    fn record(&self, id: i64, t: &Task) -> Result<(), Error> {
+        self.with_connection(|db| {
+            let tx = db.transaction()?;
+            let stop = t.progress.as_ref().is_some_and(|p| p.complete);
+            tx.execute(
+                "INSERT INTO tasks(subscription_id,body) VALUES (?,?)",
+                params![id, encode(t)?],
+            )?;
+            tx.execute(
+                "UPDATE subscriptions SET last_check=?,progress=coalesce(?,progress),
+                enabled=CASE WHEN ? THEN 0 ELSE enabled END WHERE id=?",
+                params![
+                    encode(&t.summary)?,
+                    t.progress.as_ref().map(encode).transpose()?,
+                    stop,
+                    id
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+    fn history(&self, id: Option<i64>) -> Result<Vec<Task>, Error> {
+        self.with_connection(|db| {
+            let mut stmt = db.prepare(
+                "SELECT body FROM tasks WHERE ?1 IS NULL OR subscription_id=?1
+                 ORDER BY id DESC LIMIT 100",
+            )?;
+            Ok(stmt
+                .query_map([id], |r| decode(r.get(0)?))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    fn list(&self) -> Result<Vec<Entry>, Error> {
+        self.with_connection(|db| {
+            let mut stmt = db.prepare("SELECT id, tmdb_id, title, season, keyword, directory, start, filter,
+                                       template, interval_minutes, enabled, poster, use_defaults, last_check, progress
+                                       FROM subscriptions ORDER BY id DESC")?;
+            let entries = stmt.query_map([], |row| Ok(Entry {
+                id: row.get(0)?,
+                subscription: Subscription {
+                    tmdb_id: row.get(1)?, title: row.get(2)?, season: row.get(3)?,
+                    keyword: row.get(4)?, directory: row.get(5)?, start: row.get(6)?,
+                    filter: row.get(7)?, template: row.get(8)?, interval_minutes: row.get(9)?,
+                    enabled: row.get(10)?, poster: row.get(11)?, use_defaults: row.get(12)?,
+                },
+                last: row.get::<_, Option<String>>(13)?.map(decode).transpose()?,
+                progress: row.get::<_, Option<String>>(14)?.map(decode).transpose()?,
+            }))?;
+            Ok(entries.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    fn episode_progress(&self, id: i64) -> Result<EpisodeProgress, Error> {
+        self.with_connection(|db| {
+            let (progress, latest) = db.query_row(
+                "SELECT progress, (SELECT body FROM tasks WHERE subscription_id = ?1 ORDER BY id DESC LIMIT 1)
+                 FROM subscriptions WHERE id = ?1 AND progress IS NOT NULL",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            ).optional()?.ok_or(Error::Missing)?;
+            let task = latest.map(decode::<Task>).transpose()?;
+            Ok(EpisodeProgress {
+                progress: decode(progress)?,
+                stale: task.as_ref().is_some_and(|t| t.progress.is_none()),
+                matches: task.map(|t| t.matches).unwrap_or_default(),
+            })
+        })
+    }
+
+    fn save(&self, id: Option<i64>, s: &Subscription) -> Result<i64, Error> {
+        self.with_connection(|db| {
+            let fields = params![
+                s.tmdb_id,
+                s.title,
+                s.season,
+                s.keyword,
+                s.directory,
+                s.start,
+                s.filter,
+                s.template,
+                s.interval_minutes,
+                s.enabled,
+                s.poster,
+                s.use_defaults,
+                id
+            ];
+            if let Some(id) = id {
+                let changed = db.execute(
+                    "UPDATE subscriptions SET tmdb_id=?1, title=?2, season=?3,
+                    keyword=?4, directory=?5, start=?6, filter=?7, template=?8, interval_minutes=?9,
+                    enabled=?10,poster=?11,use_defaults=?12,
+                    last_check=CASE WHEN tmdb_id=?1 AND season=?3 AND directory=?5 AND start=?6 THEN last_check END,
+                    progress=CASE WHEN tmdb_id=?1 AND season=?3 AND directory=?5 AND start=?6 THEN progress END WHERE id=?13",
+                    fields,
+                )?;
+                if changed == 0 {
+                    return Err(Error::Missing);
+                }
+                Ok(id)
+            } else {
+                db.execute(
+                    "INSERT INTO subscriptions (tmdb_id,title,season,keyword,directory,start,
+                    filter,template,interval_minutes,enabled,poster,use_defaults,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    fields,
+                )?;
+                Ok(db.last_insert_rowid())
+            }
+        })
+    }
+
+    fn delete(&self, id: i64) -> Result<(), Error> {
+        self.with_connection(|db| {
+            if db.execute("DELETE FROM subscriptions WHERE id=?", [id])? == 0 {
+                return Err(Error::Missing);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_survives_reopen_and_failed_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = Store::open(path.clone()).unwrap();
+        let mut item: Subscription = serde_json::from_value(serde_json::json!({
+            "tmdb_id":1,"title":"剧","season":1,"start":198,"keyword":"剧","directory":"/剧","enabled":true
+        })).unwrap();
+        let id = store.save(None, &item).unwrap();
+        item.season = 2;
+        let second = store.save(None, &item).unwrap();
+        let store = Store::open(path).unwrap();
+        for _ in 0..100 {
+            item.enabled = !item.enabled;
+            store.save(Some(second), &item).unwrap();
+            store
+                .with_connection(|db| {
+                    let mut statement = db.prepare("SELECT start FROM subscriptions")?;
+                    let mut rows = statement.query([])?;
+                    assert_eq!(rows.next()?.unwrap().get::<_, u32>(0)?, 198);
+                    Ok(())
+                })
+                .unwrap();
+            let failure = store.with_connection(|db| {
+                let tx = db.transaction()?;
+                tx.execute("UPDATE subscriptions SET start=1", [])?;
+                tx.execute("UPDATE subscriptions SET season=1 WHERE id=?", [second])?;
+                tx.commit()?;
+                Ok(())
+            });
+            assert!(matches!(failure, Err(Error::Duplicate)));
+            let entries = store.list().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].subscription.enabled, item.enabled);
+            assert!(entries.iter().all(|e| e.subscription.start.get() == 198));
+        }
+        store.delete(id).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(matches!(store.save(Some(id), &item), Err(Error::Missing)));
+    }
+}

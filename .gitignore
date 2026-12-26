@@ -1,0 +1,7 @@
+.codegraph/
+/target/
+.data/
+.env
+.DS_Store
+/frontend/node_modules/
+/frontend/dist/
