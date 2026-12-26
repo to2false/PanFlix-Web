@@ -1,6 +1,5 @@
 use crate::biz::*;
 use async_trait::async_trait;
-use chrono::Local;
 use reqwest::{Client, RequestBuilder, redirect::Policy};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
@@ -132,7 +131,7 @@ impl Metadata for Clients {
             true
         } else {
             let series = self.series(id).await?;
-            let today = Local::now().date_naive();
+            let today = chrono::Utc::now().with_timezone(&beijing()).date_naive();
             matches!(series.status.as_str(), "Ended" | "Canceled")
                 || series.seasons.iter().any(|s| {
                     s.season_number > number && s.air_date.is_some_and(|date| date <= today)

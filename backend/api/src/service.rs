@@ -39,20 +39,12 @@ impl Application {
             } else if !entry.subscription.enabled {
                 continue;
             }
-            let minutes = entry
-                .subscription
-                .interval_minutes
-                .unwrap_or(settings.interval_minutes)
-                .get();
-            if scheduled
-                && entry.last.as_ref().is_some_and(|last| {
-                    chrono::Utc::now() - last.started
-                        < chrono::Duration::minutes(i64::from(minutes))
-                })
-            {
+            let now = chrono::Utc::now();
+            let plan = entry.plan(now, settings.interval_minutes);
+            if scheduled && plan.as_ref().is_none_or(|p| p.next_check > now) {
                 continue;
             }
-            let task = Task::check(
+            let mut task = Task::check(
                 remote.as_ref(),
                 &settings,
                 entry.subscription,
@@ -64,6 +56,16 @@ impl Application {
                 },
             )
             .await;
+            task.summary.window_start = plan.and_then(|p| p.window_start);
+            if scheduled
+                && let Some(start) = task.summary.window_start
+                && let Some(progress) = &task.progress
+                && !progress.complete
+                && progress.missing.is_empty()
+                && !progress.caught_up_since(start)
+            {
+                task.summary.status = "等待播出信息".into();
+            }
             self.repo.record(entry.id, &task)?;
             tasks.push(task);
         }
@@ -95,28 +97,43 @@ pub struct LibraryProgress {
     latest: Option<u32>,
     next: Option<chrono::NaiveDate>,
     saved: usize,
+    latest_saved: Option<u32>,
     missing: usize,
     complete: bool,
 }
 
-pub async fn library(State(app): State<App>) -> Result<Json<Vec<Entry<LibraryProgress>>>, Error> {
+#[derive(Serialize)]
+pub struct LibraryItem {
+    #[serde(flatten)]
+    entry: Entry<LibraryProgress>,
+    plan: Option<Plan>,
+}
+
+pub async fn library(State(app): State<App>) -> Result<Json<Vec<LibraryItem>>, Error> {
+    let default = app.repo.settings()?.interval_minutes;
+    let now = chrono::Utc::now();
     let items = app
         .repo
         .list()?
         .into_iter()
         .map(|item| {
+            let plan = item.plan(now, default);
             let progress = item.progress.map(|p| LibraryProgress {
                 latest: p.latest,
                 next: p.next,
-                saved: p.files.range(item.subscription.start.get()..).count(),
+                saved: p.files.len(),
+                latest_saved: p.latest_saved(),
                 missing: p.missing.len(),
                 complete: p.complete,
             });
-            Entry {
-                id: item.id,
-                subscription: item.subscription,
-                last: item.last,
-                progress,
+            LibraryItem {
+                plan,
+                entry: Entry {
+                    id: item.id,
+                    subscription: item.subscription,
+                    last: item.last,
+                    progress,
+                },
             }
         })
         .collect();
@@ -129,6 +146,24 @@ pub async fn episode_progress(
 ) -> Result<Json<EpisodeProgress>, Error> {
     Ok(Json(app.repo.episode_progress(id)?))
 }
+pub async fn refresh(State(app): State<App>, Path(id): Path<i64>) -> Result<StatusCode, Error> {
+    let _worker = app.checks.lock().await;
+    let mut entry = app
+        .repo
+        .list()?
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or(Error::Missing)?;
+    let settings = app.repo.settings()?;
+    let remote = (app.connect)(settings.clone())?;
+    let scan = entry
+        .subscription
+        .scan(remote.as_ref(), &settings, entry.progress)
+        .await?;
+    app.repo.save_progress(id, &scan.progress)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn save(
     State(app): State<App>,
     id: Option<Path<i64>>,
@@ -155,7 +190,9 @@ pub async fn preview(
         snapshot.subscription.filter = defaults.filter;
         snapshot.subscription.template = defaults.template;
     }
-    Ok(Json(snapshot.preview(chrono::Local::now().date_naive())?))
+    Ok(Json(snapshot.preview(
+        chrono::Utc::now().with_timezone(&beijing()).date_naive(),
+    )?))
 }
 pub async fn live(
     State(app): State<App>,

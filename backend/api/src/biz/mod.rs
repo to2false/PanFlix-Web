@@ -1,8 +1,10 @@
 mod matcher;
 mod preview;
 mod remote;
+mod schedule;
 mod sync;
 pub use remote::*;
+pub use schedule::*;
 pub use sync::*;
 
 use matcher::Rules;
@@ -40,6 +42,7 @@ pub struct Subscription<Start = NonZeroU32> {
     #[serde(default = "default_template")]
     pub template: String,
     pub interval_minutes: Option<NonZeroU32>,
+    pub window: Option<CheckWindow>,
     pub enabled: bool,
     #[serde(default)]
     pub poster: Option<String>,
@@ -59,6 +62,9 @@ impl<Start> Subscription<Start> {
         if self.title.is_empty() || self.keyword.is_empty() || self.directory.is_empty() {
             return Err(Error::Invalid("剧名、关键词和目标目录不能为空".into()));
         }
+        if let Some(window) = &self.window {
+            window.validate()?;
+        }
         Rules::new(&self.title, self.season, &self.filter, &self.template).map_err(Error::Invalid)
     }
 }
@@ -74,6 +80,7 @@ pub struct Entry<P = Progress> {
 
 #[derive(Serialize)]
 pub struct EpisodeProgress {
+    pub searched: Option<usize>,
     pub progress: Progress,
     pub matches: Vec<Match>,
     pub stale: bool,
@@ -82,6 +89,7 @@ pub struct EpisodeProgress {
 pub trait Repository: Send + Sync {
     fn settings(&self) -> Result<Settings, Error>;
     fn configure(&self, settings: &Settings) -> Result<(), Error>;
+    fn save_progress(&self, id: i64, progress: &Progress) -> Result<(), Error>;
     fn record(&self, id: i64, task: &Task) -> Result<(), Error>;
     fn history(&self, id: Option<i64>) -> Result<Vec<Task>, Error>;
     fn list(&self) -> Result<Vec<Entry>, Error>;

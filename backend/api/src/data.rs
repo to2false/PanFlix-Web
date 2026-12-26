@@ -2,7 +2,9 @@ mod external;
 mod quark;
 mod telegram;
 mod tmdb_web;
-use crate::biz::{Entry, EpisodeProgress, Error, Repository, Settings, Subscription, Task};
+use crate::biz::{
+    Entry, EpisodeProgress, Error, Progress, Repository, Settings, Subscription, Task,
+};
 pub use external::Clients;
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, params};
@@ -17,9 +19,15 @@ impl Store {
             db.execute_batch(include_str!(
                 "../../../database/migrations/001_subscriptions.sql"
             ))?;
-            if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+            let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+            if version < 2 {
                 let tx = db.transaction()?;
                 tx.execute_batch(include_str!("../../../database/migrations/002_sync.sql"))?;
+                tx.commit()?;
+            }
+            if version < 3 {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../../../database/migrations/003_window.sql"))?;
                 tx.commit()?;
             }
             Ok(())
@@ -57,6 +65,12 @@ fn decode<T: serde::de::DeserializeOwned>(s: String) -> rusqlite::Result<T> {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })
 }
+fn decode_progress(value: String) -> rusqlite::Result<Progress> {
+    let mut progress: Progress = decode(value)?;
+    progress.retain_updates();
+    Ok(progress)
+}
+
 fn encode(value: &impl serde::Serialize) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|_| Error::Storage)
 }
@@ -81,6 +95,19 @@ impl Repository for Store {
             Ok(())
         })
     }
+    fn save_progress(&self, id: i64, progress: &Progress) -> Result<(), Error> {
+        self.with_connection(|db| {
+            if db.execute(
+                "UPDATE subscriptions SET progress=? WHERE id=?",
+                params![encode(progress)?, id],
+            )? == 0
+            {
+                return Err(Error::Missing);
+            }
+            Ok(())
+        })
+    }
+
     fn record(&self, id: i64, t: &Task) -> Result<(), Error> {
         self.with_connection(|db| {
             let tx = db.transaction()?;
@@ -118,7 +145,7 @@ impl Repository for Store {
     fn list(&self) -> Result<Vec<Entry>, Error> {
         self.with_connection(|db| {
             let mut stmt = db.prepare("SELECT id, tmdb_id, title, season, keyword, directory, start, filter,
-                                       template, interval_minutes, enabled, poster, use_defaults, last_check, progress
+                                       template, interval_minutes, enabled, poster, use_defaults, last_check, progress, check_window
                                        FROM subscriptions ORDER BY id DESC")?;
             let entries = stmt.query_map([], |row| Ok(Entry {
                 id: row.get(0)?,
@@ -126,10 +153,11 @@ impl Repository for Store {
                     tmdb_id: row.get(1)?, title: row.get(2)?, season: row.get(3)?,
                     keyword: row.get(4)?, directory: row.get(5)?, start: row.get(6)?,
                     filter: row.get(7)?, template: row.get(8)?, interval_minutes: row.get(9)?,
+                    window: row.get::<_, Option<String>>(15)?.map(decode).transpose()?,
                     enabled: row.get(10)?, poster: row.get(11)?, use_defaults: row.get(12)?,
                 },
                 last: row.get::<_, Option<String>>(13)?.map(decode).transpose()?,
-                progress: row.get::<_, Option<String>>(14)?.map(decode).transpose()?,
+                progress: row.get::<_, Option<String>>(14)?.map(decode_progress).transpose()?,
             }))?;
             Ok(entries.collect::<rusqlite::Result<_>>()?)
         })
@@ -143,10 +171,18 @@ impl Repository for Store {
                 [id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             ).optional()?.ok_or(Error::Missing)?;
-            let task = latest.map(decode::<Task>).transpose()?;
+            let progress = decode_progress(progress)?;
+            // A directory refresh has no task. Only show matches from this snapshot.
+            let task = latest.map(decode::<Task>).transpose()?.filter(|t| {
+                match &t.progress {
+                    Some(p) => p.scanned_at == progress.scanned_at,
+                    None => progress.scanned_at.is_none_or(|at| at <= t.summary.started),
+                }
+            });
             Ok(EpisodeProgress {
-                progress: decode(progress)?,
+                progress,
                 stale: task.as_ref().is_some_and(|t| t.progress.is_none()),
+                searched: task.as_ref().and_then(|t| t.searched),
                 matches: task.map(|t| t.matches).unwrap_or_default(),
             })
         })
@@ -167,15 +203,16 @@ impl Repository for Store {
                 s.enabled,
                 s.poster,
                 s.use_defaults,
+                s.window.as_ref().map(encode).transpose()?,
                 id
             ];
             if let Some(id) = id {
                 let changed = db.execute(
                     "UPDATE subscriptions SET tmdb_id=?1, title=?2, season=?3,
                     keyword=?4, directory=?5, start=?6, filter=?7, template=?8, interval_minutes=?9,
-                    enabled=?10,poster=?11,use_defaults=?12,
+                    enabled=?10,poster=?11,use_defaults=?12,check_window=?13,
                     last_check=CASE WHEN tmdb_id=?1 AND season=?3 AND directory=?5 AND start=?6 THEN last_check END,
-                    progress=CASE WHEN tmdb_id=?1 AND season=?3 AND directory=?5 AND start=?6 THEN progress END WHERE id=?13",
+                    progress=CASE WHEN tmdb_id=?1 AND season=?3 AND directory=?5 AND start=?6 THEN progress END WHERE id=?14",
                     fields,
                 )?;
                 if changed == 0 {
@@ -185,7 +222,7 @@ impl Repository for Store {
             } else {
                 db.execute(
                     "INSERT INTO subscriptions (tmdb_id,title,season,keyword,directory,start,
-                    filter,template,interval_minutes,enabled,poster,use_defaults,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    filter,template,interval_minutes,enabled,poster,use_defaults,check_window,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     fields,
                 )?;
                 Ok(db.last_insert_rowid())
@@ -206,6 +243,38 @@ impl Repository for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_preserves_periodic_subscriptions_and_window_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!(
+            "../../../database/migrations/001_subscriptions.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!("../../../database/migrations/002_sync.sql"))
+            .unwrap();
+        db.execute("INSERT INTO subscriptions (tmdb_id,season,title,keyword,directory,start,filter,template,interval_minutes,enabled)
+            VALUES (1,1,'仙逆','仙逆','/仙逆/',1,'','{TASKNAME}.{SXX}E{E}.{EXT}',30,1)", []).unwrap();
+        drop(db);
+        let store = Store::open(path.clone()).unwrap();
+        let item = store.list().unwrap().pop().unwrap();
+        assert!(item.subscription.enabled);
+        assert_eq!(item.subscription.interval_minutes.unwrap().get(), 30);
+        let mut body = serde_json::to_value(item.subscription).unwrap();
+        assert!(body["window"].is_null());
+        let window = serde_json::json!({"days":[7],"start":"18:00","end":"20:00","interval_minutes":5,"retry_minutes":60});
+        body["window"] = window.clone();
+        let mut edited: Subscription = serde_json::from_value(body).unwrap();
+        edited.validate().unwrap();
+        store.save(Some(item.id), &edited).unwrap();
+        let restored = Store::open(path).unwrap().list().unwrap().pop().unwrap();
+        assert_eq!(
+            serde_json::to_value(restored.subscription).unwrap()["window"],
+            window
+        );
+    }
 
     #[test]
     fn subscription_survives_reopen_and_failed_transactions() {

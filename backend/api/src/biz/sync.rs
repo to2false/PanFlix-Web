@@ -1,8 +1,8 @@
 use super::{
-    Error, Remote, Season, Settings, Subscription, TransferOutcome,
-    preview::{aired, complete, gaps},
+    Error, Remote, Rules, Season, Settings, Subscription, TransferOutcome,
+    preview::{aired, complete, updates},
 };
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +22,8 @@ pub enum Trigger {
 #[derive(Serialize, Deserialize)]
 pub struct Summary {
     pub started: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_start: Option<DateTime<Utc>>,
     pub status: String,
     pub trigger: Trigger,
     pub elapsed_ms: u64,
@@ -31,15 +33,34 @@ pub struct Summary {
 pub struct Saved {
     pub name: String,
     pub source: Option<String>,
+    pub size: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Progress {
+    pub scanned_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub recent: Vec<u32>,
     pub season: Season,
     pub latest: Option<u32>,
     pub next: Option<NaiveDate>,
     pub files: BTreeMap<u32, Saved>,
     pub missing: BTreeSet<u32>,
     pub complete: bool,
+}
+
+impl Progress {
+    pub fn latest_saved(&self) -> Option<u32> {
+        self.files.keys().next_back().copied()
+    }
+
+    // Existing snapshots may still include gaps below the last saved episode.
+    pub fn retain_updates(&mut self) {
+        let last = self.latest_saved();
+        self.missing.retain(|n| match last {
+            Some(saved) => *n > saved,
+            None => Some(*n) == self.latest,
+        });
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +87,80 @@ pub struct Task {
     pub warnings: Vec<String>,
 }
 
+pub struct Scan {
+    pub progress: Progress,
+    rules: Rules,
+    fid: String,
+    today: NaiveDate,
+}
+
+impl Subscription {
+    pub async fn scan(
+        &mut self,
+        remote: &dyn Remote,
+        settings: &Settings,
+        previous: Option<Progress>,
+    ) -> Result<Scan, Error> {
+        if self.use_defaults {
+            self.filter = settings.filter.clone();
+            self.template = settings.template.clone();
+        }
+        let rules = self.validate()?;
+        let season = remote.season(self.tmdb_id, self.season).await?;
+        let dir = remote.directory(&self.directory).await?;
+        let now = Utc::now().with_timezone(&super::beijing());
+        let today = now.date_naive();
+        let broadcast = aired(&season.episodes, today);
+        let mut files = BTreeMap::new();
+        let mut recent = Vec::new();
+        for file in dir.files.iter().filter(|f| !f.dir) {
+            if let Some(n) = rules.identify(&file.name, true) {
+                // Quark lists files by descending update time, independent of episode order.
+                if recent.len() < 3 && !files.contains_key(&n) {
+                    recent.push(n);
+                }
+                let source = previous
+                    .as_ref()
+                    .and_then(|p| p.files.get(&n))
+                    .filter(|old| old.name == file.name)
+                    .and_then(|old| old.source.clone());
+                files.insert(
+                    n,
+                    Saved {
+                        name: file.name.clone(),
+                        source,
+                        size: file.size,
+                    },
+                );
+            }
+        }
+        let last = files.keys().next_back().copied();
+        let missing = updates(&broadcast, last, dir.files.is_empty())?;
+        let next = season
+            .episodes
+            .iter()
+            .filter_map(|e| e.air_date)
+            .filter(|d| *d > today)
+            .min();
+        let progress = Progress {
+            scanned_at: Some(now.into()),
+            recent,
+            latest: broadcast.last().copied(),
+            next,
+            files,
+            missing,
+            complete: complete(&season.episodes, season.ended, last, today),
+            season,
+        };
+        Ok(Scan {
+            progress,
+            rules,
+            fid: dir.fid,
+            today,
+        })
+    }
+}
+
 impl Task {
     pub async fn check(
         remote: &dyn Remote,
@@ -78,6 +173,7 @@ impl Task {
         let mut task = Task {
             summary: Summary {
                 started: Utc::now(),
+                window_start: None,
                 status: String::new(),
                 trigger,
                 elapsed_ms: 0,
@@ -89,12 +185,11 @@ impl Task {
             matches: vec![],
             warnings: vec![],
         };
-        if sub.use_defaults {
-            sub.filter = settings.filter.clone();
-            sub.template = settings.template.clone();
-        }
         let dry = trigger == Trigger::Preview;
-        task.summary.status = match task.execute(remote, &mut sub, previous, dry).await {
+        task.summary.status = match task
+            .execute(remote, settings, &mut sub, previous, dry)
+            .await
+        {
             Ok(status) => status.into(),
             Err(err) => err.to_string(),
         };
@@ -105,49 +200,20 @@ impl Task {
     async fn execute(
         &mut self,
         remote: &dyn Remote,
+        settings: &Settings,
         sub: &mut Subscription,
         previous: Option<Progress>,
         dry: bool,
     ) -> Result<&'static str, Error> {
-        let rules = sub.validate()?;
-        let season = remote.season(sub.tmdb_id, sub.season).await?;
-        let dir = remote.directory(&sub.directory).await?;
-        let today = Local::now().date_naive();
-        let start = sub.start.get();
-        let broadcast = aired(&season.episodes, today);
-        let mut files = BTreeMap::new();
-        for file in dir.files.iter().filter(|f| !f.dir) {
-            if let Some(n) = rules.identify(&file.name, true) {
-                let source = previous
-                    .as_ref()
-                    .and_then(|p| p.files.get(&n))
-                    .filter(|old| old.name == file.name)
-                    .and_then(|old| old.source.clone());
-                files.insert(
-                    n,
-                    Saved {
-                        name: file.name.clone(),
-                        source,
-                    },
-                );
-            }
-        }
-        self.before = files.keys().copied().collect();
-        let mut pending = gaps(&broadcast, &self.before, start);
-        let next = season
-            .episodes
-            .iter()
-            .filter_map(|e| e.air_date)
-            .filter(|d| *d > today)
-            .min();
-        let progress = self.progress.insert(Progress {
-            latest: broadcast.last().copied(),
-            next,
-            files,
-            missing: pending.clone(),
-            season,
-            complete: false,
-        });
+        let Scan {
+            progress,
+            rules,
+            fid,
+            today,
+        } = sub.scan(remote, settings, previous).await?;
+        self.before = progress.files.keys().copied().collect();
+        let mut pending = progress.missing.clone();
+        let progress = self.progress.insert(progress);
         let mut failed = BTreeSet::new();
         if !pending.is_empty() {
             let results = remote.search(&sub.keyword).await?;
@@ -189,7 +255,7 @@ impl Task {
                 if dry || batch.is_empty() {
                     continue;
                 }
-                let outcomes = match remote.transfer(&shared, &batch, &dir.fid).await {
+                let outcomes = match remote.transfer(&shared, &batch, &fid).await {
                     Ok(outcomes) => outcomes,
                     Err(err) => {
                         for hit in &mut self.matches[offset..] {
@@ -203,7 +269,9 @@ impl Task {
                         continue;
                     }
                 };
-                for (hit, outcome) in self.matches[offset..].iter_mut().zip(outcomes) {
+                for ((hit, file), outcome) in
+                    self.matches[offset..].iter_mut().zip(batch).zip(outcomes)
+                {
                     let TransferOutcome::Saved(id) = outcome else {
                         failed.insert(hit.episode);
                         hit.result = if matches!(outcome, TransferOutcome::NotSaved) {
@@ -230,24 +298,26 @@ impl Task {
                         Saved {
                             name,
                             source: Some(hit.share_url.clone()),
+                            size: file.size,
                         },
                     );
+                    progress.recent.insert(0, hit.episode);
+                    progress.recent.truncate(3);
                     progress.missing.remove(&hit.episode);
                 }
             }
         }
-        let saved = progress.files.keys().copied().collect();
+        progress.retain_updates();
         progress.complete = complete(
             &progress.season.episodes,
             progress.season.ended,
-            start,
-            &saved,
+            progress.latest_saved(),
             today,
         );
         Ok(if dry {
             "预览完成"
         } else if progress.complete {
-            "已完结并存齐"
+            "已完结并追平"
         } else if progress.missing.is_empty() {
             "已追平"
         } else if !failed.is_empty() {
@@ -255,7 +325,7 @@ impl Task {
         } else if self.searched == Some(0) {
             "搜索无结果"
         } else if !self.warnings.is_empty() {
-            "未存齐，详见记录"
+            "尚未追平，详见记录"
         } else {
             "等待资源"
         })

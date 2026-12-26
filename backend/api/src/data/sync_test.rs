@@ -11,6 +11,85 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+fn local_clients(settings: Settings) -> Result<Arc<dyn Remote>, Error> {
+    let mut remote = Clients::new(settings)?;
+    remote.tmdb_url = remote.settings.tmdb.clone();
+    remote.quark_url = remote.tmdb_url.clone();
+    remote.telegram_url = remote.tmdb_url.clone();
+    Ok(Arc::new(remote))
+}
+
+#[tokio::test]
+async fn scheduled_window_survives_restart_and_manual_check_ignores_window() {
+    use chrono::{Datelike, Duration, Utc};
+    let api = Router::new()
+        .route(
+            "/tv/1",
+            get(|| async { Json(json!({"status":"Returning Series","seasons":[]})) }),
+        )
+        .route(
+            "/tv/1/season/1",
+            get(|| async {
+                Json(json!({"episodes":[
+                    {"episode_number":172,"air_date":"2020-01-01"}
+                ]}))
+            }),
+        )
+        .route(
+            "/file/sort",
+            get(|| async {
+                Json(json!({"code":0,"data":{"list":[
+                    {"fid":"172","file_name":"仙逆.S01E172.mp4","dir":false}
+                ]}}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let open = || crate::service::Application {
+        repo: Arc::new(Store::open(dir.path().join("schedule.db")).unwrap()),
+        checks: Default::default(),
+        connect: local_clients,
+    };
+    let app = open();
+    app.repo
+        .configure(&Settings {
+            tmdb: base,
+            cookie: "fixture=1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let now = Utc::now().with_timezone(&beijing());
+    let subscription = |start: chrono::DateTime<chrono::FixedOffset>| {
+        serde_json::from_value(json!({
+            "tmdb_id":1,"title":"仙逆","season":1,"keyword":"仙逆","directory":"/","start":1,"enabled":true,
+            "window":{"days":[start.weekday().number_from_monday()],"start":start.format("%H:%M").to_string(),
+            "end":(start+Duration::hours(1)).format("%H:%M").to_string(),"interval_minutes":5}
+        })).unwrap()
+    };
+    let id = app
+        .repo
+        .save(None, &subscription(now - Duration::minutes(2)))
+        .unwrap();
+    let tasks = app.run(None, true).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].summary.status, "等待播出信息");
+    assert!(tasks[0].searched.is_none());
+    drop(app);
+    let app = open();
+    assert!(app.run(None, true).await.unwrap().is_empty());
+    app.repo
+        .save(Some(id), &subscription(now + Duration::hours(2)))
+        .unwrap();
+    assert!(app.run(None, true).await.unwrap().is_empty());
+    let tasks = app.run(Some(id), false).await.unwrap();
+    assert_eq!(tasks[0].summary.status, "已追平");
+    assert!(tasks[0].summary.window_start.is_none());
+    assert_eq!(app.repo.history(Some(id)).unwrap().len(), 2);
+    server.abort();
+}
+
 #[tokio::test]
 async fn telegram_search_runs_enabled_channels_in_parallel() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -98,12 +177,21 @@ async fn preview_transfer_retry_and_stop() {
             {"episode_number":198,"air_date":"2020-01-01"},{"episode_number":199,"air_date":"2020-01-02"},
             {"episode_number":200,"air_date":"2020-01-03"}
         ]}))}))
-        .route("/file/sort",get(move |Query(q):Query<HashMap<String,String>>| {
+        .route("/file/sort",get(move |Query(q):Query<HashMap<String,String>>, headers:axum::http::HeaderMap| {
             let saved = directory.lock().unwrap().iter().any(|s|s=="partial");
             async move {
+                let list = match headers["cookie"].to_str().unwrap() {
+                    "test=caught-up" => Some(json!([{"fid":"latest","file_name":"剧.S01E200.mp4","dir":false}])),
+                    "test=unknown" => Some(json!([{"fid":"dir","file_name":"第一季","dir":true}])),
+                    "test=empty" => Some(json!([])),
+                    _ => None,
+                };
+                if let Some(list)=list {
+                    return Json(json!({"code":0,"data":{"list":list}}));
+                }
                 let page=match q["_page"].as_str() {
                     "1"=>json!({"fid":"a","dir":false,"file_name":"说明.txt"}),
-                    "2"=>json!({"fid":"b","dir":false,"file_name":"198.mp4"}),
+                    "2"=>json!({"fid":"b","dir":false,"file_name":"198.mp4","size":12345}),
                     _=>json!({"fid":"saved200","dir":false,"file_name":"剧.S01E200.mp4"}),
                 };
                 Json(json!({"code":0,"metadata":{"_total":if saved {3} else {2}},"data":{"list":[page]}}))
@@ -140,9 +228,13 @@ async fn preview_transfer_retry_and_stop() {
             {"fid":"2","file_name":"S01E199.mp4","dir":false,"share_fid_token":"key"},
             {"fid":"3","file_name":"剧.S01E200.mp4","dir":false,"share_fid_token":"key200"}
         ]}}))}))
-        .route("/share/sharepage/save",post(move |Json(v):Json<Value>|async move{
+        .route("/share/sharepage/save",post(move |headers:axum::http::HeaderMap, Json(v):Json<Value>|async move{
             let mut log=writes.lock().unwrap();
             log.push(v["pwd_id"].as_str().unwrap().to_owned());
+            if headers["cookie"] == "test=empty" {
+                assert_eq!(v["fid_token_list"],json!(["key200"]));
+                return Json(json!({"code":0,"data":{"task_id":"single"}}));
+            }
             if log.iter().any(|s|s=="partial") {
                 assert_eq!(v["fid_token_list"],json!(["key"]));
                 return Json(json!({"code":0,"data":{"task_id":"single"}}));
@@ -184,7 +276,7 @@ async fn preview_transfer_retry_and_stop() {
     client.telegram_url = base.clone();
     client.quark_url = base.clone();
     let dir = tempfile::tempdir().unwrap();
-    let db = Store::open(dir.path().join("history.db")).unwrap();
+    let db = Arc::new(Store::open(dir.path().join("history.db")).unwrap());
     let sub = || {
         serde_json::from_value(
             json!({"tmdb_id":1,"title":"剧","keyword":"仙逆 & TV","directory":"/",
@@ -193,6 +285,16 @@ async fn preview_transfer_retry_and_stop() {
         .unwrap()
     };
     let id = db.save(None, &sub()).unwrap();
+    client.settings.cookie = "test=caught-up".into();
+    let caught_up = Task::check(&client, &settings, sub(), None, Trigger::Scheduled).await;
+    assert!(caught_up.searched.is_none());
+    let progress = caught_up.progress.unwrap();
+    assert!(progress.complete && progress.missing.is_empty());
+    client.settings.cookie = "test=unknown".into();
+    let unknown = Task::check(&client, &settings, sub(), None, Trigger::Manual).await;
+    assert!(unknown.summary.status.contains("未识别"));
+    assert!(unknown.searched.is_none() && unknown.progress.is_none());
+    client.settings.cookie = settings.cookie.clone();
     let preview = Task::check(&client, &settings, sub(), None, Trigger::Preview).await;
     assert_eq!(preview.searched, Some(2));
     assert_eq!(preview.matches.len(), 2, "{}", preview.summary.status);
@@ -227,6 +329,51 @@ async fn preview_transfer_retry_and_stop() {
     assert_eq!(preserved.files[&198].name, "198.mp4");
     assert!(preserved.missing.contains(&199));
 
+    // Refresh after a failed check must not run another check or change its schedule.
+    let app = crate::server::router(Arc::new(crate::service::Application {
+        repo: db.clone(),
+        checks: Default::default(),
+        connect: local_clients,
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/api/subscriptions/{id}/refresh",
+        listener.local_addr().unwrap()
+    );
+    let endpoint = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut config = Settings {
+        tmdb: base.clone(),
+        ..settings.clone()
+    };
+    db.configure(&config).unwrap();
+    let refresh = || client.http.post(&url).send();
+    assert_eq!(refresh().await.unwrap().status(), 204);
+    let refreshed = db.episode_progress(id).unwrap();
+    assert!(!refreshed.stale && refreshed.matches.is_empty() && refreshed.searched.is_none());
+    assert_eq!(
+        refreshed
+            .progress
+            .missing
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [199, 200]
+    );
+    let snapshot = serde_json::to_value(&refreshed.progress).unwrap();
+    assert_eq!(snapshot["files"]["198"]["size"], 12345);
+    assert!(snapshot["scanned_at"].is_string());
+    assert_eq!(snapshot["recent"], json!([198]));
+    config.cookie = "test=unknown".into();
+    db.configure(&config).unwrap();
+    assert_eq!(refresh().await.unwrap().status(), 422);
+    let entry = db.list().unwrap().pop().unwrap();
+    assert_eq!(serde_json::to_value(entry.progress).unwrap(), snapshot);
+    assert_eq!(entry.last.unwrap().started, skipped.summary.started);
+    assert!(entry.subscription.enabled);
+    assert_eq!(db.history(Some(id)).unwrap().len(), 2);
+    assert_eq!(*calls.lock().unwrap(), ["test", "backup"]);
+    endpoint.abort();
+
     client.quark_url = base;
     let unknown = Task::check(&client, &settings, sub(), None, Trigger::Manual).await;
     assert_eq!(unknown.summary.status, "转存失败");
@@ -246,6 +393,11 @@ async fn preview_transfer_retry_and_stop() {
     let detail = db.episode_progress(id).unwrap();
     assert!(!detail.stale);
     assert_eq!(detail.matches.len(), task.matches.len());
+    assert_eq!(detail.searched, Some(2));
+    assert_eq!(
+        serde_json::to_value(&detail.progress).unwrap()["recent"],
+        json!([199, 200, 198])
+    );
     assert!(!db.list().unwrap()[0].subscription.enabled);
     assert_eq!(db.history(Some(id)).unwrap().len(), 3);
     assert_eq!(
@@ -260,6 +412,14 @@ async fn preview_transfer_retry_and_stop() {
             "剧.S01E199.mp4"
         ]
     );
+    calls.lock().unwrap().clear();
+    client.settings.cookie = "test=empty".into();
+    let empty = Task::check(&client, &settings, sub(), None, Trigger::Scheduled).await;
+    assert_eq!(*calls.lock().unwrap(), ["test"]);
+    assert_eq!(empty.matches.len(), 1);
+    assert_eq!(empty.matches[0].episode, 200);
+    assert_eq!(empty.matches[0].result, "已转存");
+    assert!(empty.progress.unwrap().complete);
     server.abort();
 }
 
