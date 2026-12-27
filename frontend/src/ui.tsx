@@ -95,53 +95,69 @@ export function DirectoryInput({
   onChange?: (path: string) => void
   id?: string
 }) {
-  const [path, setPath] = useState('')
-  const listing = useData<{ files: DriveFile[] }>(path ? 'directory?path=' + encodeURIComponent(path) : null)
-  const folders = listing.value?.files.filter((f) => f.dir)
+  const [open, setOpen] = useState(false)
   return (
     <>
       <Space.Compact block>
         <Input id={id} value={value} onChange={(e) => onChange?.(e.target.value)} placeholder="/动漫/剧名/" />
-        <Button icon={<FolderOpenOutlined />} onClick={() => setPath('/')}>
+        <Button icon={<FolderOpenOutlined />} onClick={() => setOpen(true)}>
           浏览目录
         </Button>
       </Space.Compact>
-      <Modal
-        open={!!path}
-        title="选择夸克目录"
-        onCancel={() => setPath('')}
-        okText="选择此目录"
-        okButtonProps={{ disabled: !folders }}
-        onOk={() => {
+      {open && (
+        <DirectoryPicker onClose={() => setOpen(false)} onSelect={path => {
           onChange?.(path)
-          setPath('')
-        }}
-      >
-        <div className="flex path">
-          <Button
-            aria-label="上一级"
-            icon={<ArrowUpOutlined />}
-            disabled={path === '/'}
-            onClick={() => setPath(path.slice(0, path.lastIndexOf('/', path.length - 2) + 1))}
-          />
-          {path}
-        </div>
-        <div className="folders">
-          {!folders ? (
-            listing.placeholder
-          ) : folders.length ? (
-            folders.map((f) => (
-              <button key={f.fid} onClick={() => setPath(path + f.file_name + '/')}>
-                <FolderFilled />
-                {f.file_name}
-                <RightOutlined />
-              </button>
-            ))
-          ) : (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有子目录" />
-          )}
-        </div>
-      </Modal>
+          setOpen(false)
+        }} />
+      )}
     </>
+  )
+}
+
+export function DirectoryPicker({ title = '选择夸克目录', busy = false, onClose, onSelect }: {
+  title?: string
+  busy?: boolean
+  onClose: () => void
+  onSelect: (path: string) => void
+}) {
+  const [path, setPath] = useState('/')
+  const listing = useData<{ files: DriveFile[] }>('directory?path=' + encodeURIComponent(path))
+  const folders = listing.value?.files.filter((f) => f.dir)
+  return (
+    <Modal
+      open
+      title={title}
+      onCancel={() => { if (!busy) onClose() }}
+      okText="选择此目录"
+      okButtonProps={{ disabled: !folders }}
+      cancelButtonProps={{ disabled: busy }}
+      confirmLoading={busy}
+      onOk={() => onSelect(path)}
+    >
+      <div className="flex path">
+        <Button
+          aria-label="上一级"
+          icon={<ArrowUpOutlined />}
+          disabled={busy || path === '/'}
+          onClick={() => setPath(path.slice(0, path.lastIndexOf('/', path.length - 2) + 1))}
+        />
+        {path}
+      </div>
+      <div className="folders">
+        {!folders ? (
+          listing.placeholder
+        ) : folders.length ? (
+          folders.map((f) => (
+            <button key={f.fid} disabled={busy} onClick={() => setPath(path + f.file_name + '/')}>
+              <FolderFilled />
+              {f.file_name}
+              <RightOutlined />
+            </button>
+          ))
+        ) : (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有子目录" />
+        )}
+      </div>
+    </Modal>
   )
 }

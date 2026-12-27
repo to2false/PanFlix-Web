@@ -174,7 +174,7 @@ export function Resources({ settings, item, onSaved }: {
   const { state } = useLocation()
   const [query, setQuery] = useState<string>(item?.keyword || state?.keyword || '')
   const [keyword, setKeyword] = useState(query.trim())
-  const [path, setPath] = useState<string>(item?.directory || state?.directory || settings.directory)
+  const [path, setPath] = useState<string>(item ? item.directory ?? '' : state?.directory || settings.directory)
   const [share, setShare] = useState<Resource>()
   const channels = settings.telegram ? settings.channels.filter((c) => c.enabled) : []
   const { message } = App.useApp()

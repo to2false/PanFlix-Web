@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Collapse, Drawer, Empty, Modal, Segmented, Tag } from 'antd'
+import { Alert, App, Button, Collapse, Drawer, Empty, Modal, Segmented, Tag } from 'antd'
 import {
   ArrowLeftOutlined, CloudOutlined, EditOutlined, FileOutlined, FolderFilled,
   HistoryOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined,
@@ -15,9 +15,9 @@ import { windowLabel } from './Schedule'
 import { TaskView } from './History'
 import { Resources } from './Resources'
 import { fileSize } from './ShareBrowser'
-import { Poster, useAction, useData } from './ui'
+import { DirectoryPicker, Poster, useAction, useData } from './ui'
 
-type Panel = 'history' | 'files' | 'search' | 'edit'
+type Panel = 'history' | 'files' | 'search' | 'edit' | 'directory'
 const episodeBatch = 10
 
 export function Detail({ item, settings, ready, busy, check, update }: {
@@ -29,6 +29,7 @@ export function Detail({ item, settings, ready, busy, check, update }: {
   update: () => Promise<void>
 }) {
   const navigate = useNavigate()
+  const { modal } = App.useApp()
   const [panel, open] = useState<Panel>()
   const close = () => open(undefined)
   const { run, busy: refreshing, message } = useAction()
@@ -48,7 +49,7 @@ export function Detail({ item, settings, ready, busy, check, update }: {
   const { value, placeholder } = useData<Season | EpisodeProgress>(
     item.progress ? path + '/progress' : 'shows/' + item.tmdb_id + '/' + item.season, item,
   )
-  const detail = value && 'progress' in value ? value : undefined
+  const detail = item.progress && value && 'progress' in value ? value : undefined
   const p = detail?.progress
   const season = value && ('progress' in value ? value.progress.season : value)
   const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
@@ -68,7 +69,8 @@ export function Detail({ item, settings, ready, busy, check, update }: {
   const waiting = detail?.searched != null && !detail.matches.some(
     m => p?.missing.includes(m.episode) && m.result.startsWith('转存失败'),
   )
-  const status = detail?.stale ? '进度待刷新'
+  const status = !item.directory ? '未关联网盘'
+    : detail?.stale ? '进度待刷新'
     : !item.progress ? '等待首次检查'
     : outdated ? '新集已播，待检查'
     : item.window && item.enabled && item.last?.status === '等待播出信息' && !pending && item.plan?.state !== '本轮已追平' ? '等待播出信息'
@@ -78,11 +80,29 @@ export function Detail({ item, settings, ready, busy, check, update }: {
   const latestFiles = p?.recent.length ? p.recent.map(n => p.files[n])
     : Object.values(p?.files ?? {}).reverse().slice(0, 3)
   const channels = settings.telegram ? settings.channels.filter(c => c.enabled).length : 0
-  const firstSetup = !item.enabled && !item.last && !item.progress
+  const firstSetup = !!item.directory && !item.enabled && !item.last && !item.progress
   const refresh = () => run(async () => {
     await api(path + '/refresh', 'POST')
     await update()
     message.success('网盘进度已刷新')
+  })
+  const link = (directory: string) => run(async () => {
+    await api(path + '/directory', 'PUT', { path: directory })
+    await update()
+    close()
+    message.success('已关联目录并更新网盘进度')
+  })
+  const unlink = () => modal.confirm({
+    title: '解除本季的网盘关联？',
+    content: '将暂停自动追番并清除本季的网盘进度。网盘文件、检查计划和任务记录都会保留。',
+    okText: '确认解除',
+    okButtonProps: { danger: true },
+    cancelText: '取消',
+    onOk: () => run(async () => {
+      await api(path + '/directory', 'DELETE')
+      await update()
+      message.success('已解除关联，自动追番已暂停')
+    }),
   })
   const toggle = () => run(async () => {
     await api(path, 'PUT', { ...item, enabled: !item.enabled })
@@ -110,10 +130,13 @@ export function Detail({ item, settings, ready, busy, check, update }: {
           <div><dt>下一集</dt><dd>{next ? next.air_date?.slice(5).replace('-', '/') : item.progress?.complete ? '已完结' : '待定'}</dd></div>
         </dl>
         <div className="actions detail-actions">
-          {ready ? (
+          {ready && item.directory && (
             <Button type={firstSetup ? 'default' : 'primary'} icon={<SyncOutlined />} loading={busy}
               disabled={refreshing} onClick={check}>立即追更</Button>
-          ) : <Button type="primary" onClick={() => navigate('/settings?setup=1')}>配置自动追番</Button>}
+          )}
+          {!ready && (item.directory || settings.has_cookie) && (
+            <Button type="primary" onClick={() => navigate('/settings?setup=1')}>配置自动追番</Button>
+          )}
           <Button icon={<SearchOutlined />} disabled={locked} onClick={() => open('search')}>手动搜索</Button>
           <Button icon={<HistoryOutlined />} onClick={() => open('history')}>任务记录</Button>
           <Button icon={<EditOutlined />} type={firstSetup && ready ? 'primary' : 'default'}
@@ -125,31 +148,49 @@ export function Detail({ item, settings, ready, busy, check, update }: {
         <section className="panel">
           <div className="spread">
             <h2><CloudOutlined /> 关联网盘</h2>
-            <div className="flex">
-              <Button type="text" icon={<ReloadOutlined />} disabled={busy || !settings.has_cookie}
-                loading={refreshing} onClick={refresh}>刷新网盘</Button>
-              <Button type="link" disabled={!settings.has_cookie} onClick={() => open('files')}>查看文件</Button>
-            </div>
+            {item.directory && (
+              <div className="flex">
+                <Button type="text" icon={<ReloadOutlined />} disabled={locked || !settings.has_cookie}
+                  loading={refreshing && panel !== 'directory'} onClick={refresh}>刷新网盘</Button>
+                <Button type="link" disabled={locked || !settings.has_cookie} onClick={() => open('files')}>查看文件</Button>
+              </div>
+            )}
           </div>
-          <p className="drive-path"><FolderFilled /> 夸克网盘 · {item.directory}</p>
-          <p>{!settings.has_cookie ? '请先配置夸克网盘' : item.progress
-            ? '已识别 ' + item.progress.saved + ' 集' : '尚未读取目录，刷新网盘即可同步进度'}
-            {p?.scanned_at && ' · 最近读取 ' + date(p.scanned_at)}
-          </p>
-          {latestFiles.length > 0 && (
-            <div className="recent-files">
-              {latestFiles.map(file => (
-                <div className="flex" key={file.name}>
-                  <VideoCameraOutlined /><span title={file.name}>{file.name}</span><small>{fileSize(file.size)}</small>
+          {item.directory ? (
+            <>
+              <p className="drive-path"><FolderFilled /> 夸克网盘 · {item.directory}</p>
+              <p>{!settings.has_cookie ? '请先配置夸克网盘' : item.progress
+                ? '已识别 ' + item.progress.saved + ' 集' : '尚未读取目录，刷新网盘即可同步进度'}
+                {p?.scanned_at && ' · 最近读取 ' + date(p.scanned_at)}
+              </p>
+              {latestFiles.length > 0 && (
+                <div className="recent-files">
+                  {latestFiles.map(file => (
+                    <div className="flex" key={file.name}>
+                      <VideoCameraOutlined /><span title={file.name}>{file.name}</span><small>{fileSize(file.size)}</small>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+              <div className="actions drive-actions">
+                <Button disabled={locked || !settings.has_cookie} onClick={() => open('directory')}>更换目录</Button>
+                <Button type="text" danger disabled={locked} onClick={unlink}>解除关联</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p>{settings.has_cookie ? '选择本季的夸克目录，自动识别已保存的集数。' : '请先配置夸克账号，再选择本季的保存目录。'}</p>
+              <Button className="drive-actions" type="primary" disabled={locked}
+                onClick={() => settings.has_cookie ? open('directory') : navigate('/settings?setup=1')}>
+                {settings.has_cookie ? '关联网盘' : '配置夸克账号'}
+              </Button>
+            </>
           )}
         </section>
         <section className="panel">
           <div className="spread">
             <h2>自动追番</h2>
-            {!firstSetup && (
+            {item.directory && !firstSetup && (
               <Button type="text" disabled={locked || (!ready && !item.enabled)}
                 icon={item.enabled ? <PauseCircleOutlined /> : <PlayCircleOutlined />} onClick={toggle}>
                 {item.enabled ? '暂停追番' : '恢复追番'}
@@ -182,13 +223,17 @@ export function Detail({ item, settings, ready, busy, check, update }: {
           <Editor settings={settings} item={item} onSaved={async () => { await update(); close() }} />
         </div>
       </Drawer>
-      {panel && panel !== 'edit' && (
+      {panel === 'directory' && (
+        <DirectoryPicker title={item.directory ? '更换夸克目录' : '关联夸克目录'}
+          busy={refreshing} onClose={close} onSelect={link} />
+      )}
+      {panel && panel !== 'edit' && panel !== 'directory' && (
         <Modal open centered footer={null} width={panel === 'search' ? 1040 : 760} onCancel={close}
           className={'detail-modal ' + panel}
           title={{ history: '任务记录', files: '网盘文件', search: '手动搜索' }[panel] + ' · ' + title(item)}>
           {panel === 'history' && <TaskHistory id={item.id} />}
-          {panel === 'files' && <DirectoryFiles directory={item.directory} />}
-          {panel === 'search' && <Resources settings={settings} item={item} onSaved={refresh} />}
+          {panel === 'files' && item.directory && <DirectoryFiles directory={item.directory} />}
+          {panel === 'search' && <Resources settings={settings} item={item} onSaved={item.directory ? refresh : undefined} />}
         </Modal>
       )}
     </>

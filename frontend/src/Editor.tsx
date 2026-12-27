@@ -106,6 +106,11 @@ export function Editor({ settings, item, onSaved }: { settings: Settings; item?:
     .join(' 和 ')
   const ready = !missing
   const addOnly = !ready && !item
+  const unlinked = item?.directory === null
+  const changedSeason = Form.useWatch(
+    values => values.tmdb_id !== item?.tmdb_id || values.season !== item?.season, form,
+  )
+  const keepDirectory = item && (unlinked || !changedSeason)
   const initial = {
     season: 1,
     enabled: ready,
@@ -127,6 +132,7 @@ export function Editor({ settings, item, onSaved }: { settings: Settings; item?:
     return {
       ...values,
       window: timed && window ? { ...window, retry_minutes: retry ? window.retry_minutes : null } : null,
+      directory: keepDirectory ? item.directory : addOnly ? null : values.directory,
       keyword: addOnly ? values.title : values.keyword,
       poster,
       start: item?.start ?? 1,
@@ -241,15 +247,21 @@ export function Editor({ settings, item, onSaved }: { settings: Settings; item?:
                 <Input />
               </Form.Item>
             )}
-            <Form.Item
-              hidden={addOnly}
-              label="夸克保存目录"
-              extra="从本季最高已存集数往后追，不补旧集。空目录只保存最新已播集。"
-              name="directory"
-              rules={[{ required: true, pattern: /^\//, message: '目录需以 / 开头' }]}
-            >
-              {settings.has_cookie ? <DirectoryInput /> : <Input />}
-            </Form.Item>
+            {keepDirectory ? (
+              <Form.Item label="夸克保存目录" extra="在剧集详情中管理关联目录。空目录只保存最新已播集。">
+                <p className="drive-path">{item.directory ?? '未关联网盘'}</p>
+                {!onSaved && <Link to={'/show/' + item.id}>前往剧集详情</Link>}
+              </Form.Item>
+            ) : !addOnly && (
+              <Form.Item
+                label="夸克保存目录"
+                extra="从本季最高已存集数往后追，不补旧集。空目录只保存最新已播集。"
+                name="directory"
+                rules={[{ required: true, pattern: /^\//, message: '目录需以 / 开头' }]}
+              >
+                {settings.has_cookie ? <DirectoryInput /> : <Input />}
+              </Form.Item>
+            )}
             {!addOnly && <Schedule interval={settings.interval_minutes} />}
             <Form.Item hidden={addOnly} name="use_defaults" valuePropName="checked">
               <Checkbox>跟随全局过滤与命名规则</Checkbox>
@@ -260,9 +272,9 @@ export function Editor({ settings, item, onSaved }: { settings: Settings; item?:
               label="启用订阅"
               name="enabled"
               valuePropName="checked"
-              extra="启用后将定时搜索、转存并重命名匹配文件。"
+              extra={unlinked ? '请先在剧集详情关联网盘。' : '启用后将定时搜索、转存并重命名匹配文件。'}
             >
-              <Switch disabled={!ready && !item?.enabled} />
+              <Switch disabled={unlinked || (!ready && !item?.enabled)} />
             </Form.Item>
             {addOnly && (
               <p className="add-hint">加入后即可查看播出日期。需要自动追番时，再配置 {missing}。</p>
@@ -278,7 +290,7 @@ export function Editor({ settings, item, onSaved }: { settings: Settings; item?:
                 <Tag>只读</Tag>
               </div>
               <p>根据 TMDB 播出记录和网盘目录检查新集。预览不会写入网盘。</p>
-              <Button onClick={live} disabled={busy} icon={<SearchOutlined />}>
+              <Button onClick={live} disabled={busy || unlinked} icon={<SearchOutlined />}>
                 在线测试匹配
               </Button>
               {test && <TaskView task={test} />}

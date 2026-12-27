@@ -60,7 +60,7 @@ export interface Subscription {
   poster: string | null
   season: number
   keyword: string
-  directory: string
+  directory: string | null
   start: number
   interval_minutes: number | null
   enabled: boolean

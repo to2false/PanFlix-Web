@@ -390,8 +390,12 @@ nav a .anticon {
 .detail-panels .ant-btn {
   padding-inline: 7px;
 }
+.drive-actions {
+  margin-top: 16px;
+}
 .drive-path {
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 .recent-files {
   border-top: 1px solid var(--border);

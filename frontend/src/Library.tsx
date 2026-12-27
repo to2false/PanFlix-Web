@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { App, Button, Dropdown, Empty, Tabs, Result } from 'antd'
 import {
+  CloudOutlined,
   DeleteOutlined,
   EditOutlined,
   EllipsisOutlined,
@@ -106,7 +107,12 @@ export function Library({ settings }: { settings: Settings }) {
                   trigger={['click']}
                   menu={{
                     items: [
-                      {
+                      !item.directory ? {
+                        key: 'link',
+                        icon: <CloudOutlined />,
+                        label: '关联网盘',
+                        onClick: () => navigate(path),
+                      } : {
                         key: 'check',
                         icon: <ReloadOutlined />,
                         label: ready ? '立即追更' : '配置自动追番',
@@ -119,7 +125,7 @@ export function Library({ settings }: { settings: Settings }) {
                         label: '编辑',
                         onClick: () => navigate(path + '/edit'),
                       },
-                      {
+                      !item.directory ? null : {
                         key: 'toggle',
                         icon: item.enabled ? <PauseCircleOutlined /> : <PlayCircleOutlined />,
                         label: item.enabled ? '暂停' : item.last ? '恢复' : '编辑并启用',
@@ -161,7 +167,7 @@ export function Library({ settings }: { settings: Settings }) {
               </div>
               <p>
                 第 {item.season} 季 ·{' '}
-                {p ? (p.latest ? '已播至 E' + p.latest : '暂无已播集') : '等待首次检查'}
+                {!item.directory ? '未关联网盘' : p ? (p.latest ? '已播至 E' + p.latest : '暂无已播集') : '等待首次检查'}
               </p>
               {p && (
                 <p>
