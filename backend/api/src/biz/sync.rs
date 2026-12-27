@@ -106,8 +106,9 @@ impl Subscription {
             self.template = settings.template.clone();
         }
         let rules = self.validate()?;
+        let path = self.require_directory()?;
         let season = remote.season(self.tmdb_id, self.season).await?;
-        let dir = remote.directory(&self.directory).await?;
+        let dir = remote.directory(path).await?;
         let now = Utc::now().with_timezone(&super::beijing());
         let today = now.date_naive();
         let broadcast = aired(&season.episodes, today);

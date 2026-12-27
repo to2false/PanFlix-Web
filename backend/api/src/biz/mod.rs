@@ -35,7 +35,8 @@ pub struct Subscription<Start = NonZeroU32> {
     pub title: String,
     pub season: u16,
     pub keyword: String,
-    pub directory: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub directory: Option<String>,
     pub start: Start,
     #[serde(default)]
     pub filter: String,
@@ -55,12 +56,25 @@ fn default_template() -> String {
 }
 
 impl<Start> Subscription<Start> {
+    pub fn require_directory(&self) -> Result<&str, Error> {
+        self.directory
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("请先关联网盘目录".into()))
+    }
+
     pub fn validate(&mut self) -> Result<Rules, Error> {
         self.title = self.title.trim().to_string();
         self.keyword = self.keyword.trim().to_string();
-        self.directory = self.directory.trim().to_string();
-        if self.title.is_empty() || self.keyword.is_empty() || self.directory.is_empty() {
-            return Err(Error::Invalid("剧名、关键词和目标目录不能为空".into()));
+        if self.title.is_empty() || self.keyword.is_empty() {
+            return Err(Error::Invalid("剧名和关键词不能为空".into()));
+        }
+        if let Some(path) = &mut self.directory {
+            *path = path.trim().to_owned();
+            if !path.starts_with('/') {
+                return Err(Error::Invalid("保存目录须以 / 开头".into()));
+            }
+        } else if self.enabled {
+            return Err(Error::Invalid("请先关联网盘目录".into()));
         }
         if let Some(window) = &self.window {
             window.validate()?;
@@ -89,7 +103,7 @@ pub struct EpisodeProgress {
 pub trait Repository: Send + Sync {
     fn settings(&self) -> Result<Settings, Error>;
     fn configure(&self, settings: &Settings) -> Result<(), Error>;
-    fn save_progress(&self, id: i64, progress: &Progress) -> Result<(), Error>;
+    fn set_directory(&self, id: i64, link: Option<(&str, &Progress)>) -> Result<(), Error>;
     fn record(&self, id: i64, task: &Task) -> Result<(), Error>;
     fn history(&self, id: Option<i64>) -> Result<Vec<Task>, Error>;
     fn list(&self) -> Result<Vec<Entry>, Error>;

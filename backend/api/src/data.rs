@@ -95,11 +95,16 @@ impl Repository for Store {
             Ok(())
         })
     }
-    fn save_progress(&self, id: i64, progress: &Progress) -> Result<(), Error> {
+    fn set_directory(&self, id: i64, link: Option<(&str, &Progress)>) -> Result<(), Error> {
+        // The existing NOT NULL column stores an unlinked subscription as an empty path.
+        let path = link.map_or("", |(path, _)| path);
+        let progress = link.map(|(_, progress)| encode(progress)).transpose()?;
         self.with_connection(|db| {
             if db.execute(
-                "UPDATE subscriptions SET progress=? WHERE id=?",
-                params![encode(progress)?, id],
+                "UPDATE subscriptions SET directory=?1, progress=?2,
+                 enabled=CASE WHEN ?1='' THEN 0 ELSE enabled END,
+                 last_check=CASE WHEN directory=?1 THEN last_check END WHERE id=?3",
+                params![path, progress, id],
             )? == 0
             {
                 return Err(Error::Missing);
@@ -144,7 +149,7 @@ impl Repository for Store {
 
     fn list(&self) -> Result<Vec<Entry>, Error> {
         self.with_connection(|db| {
-            let mut stmt = db.prepare("SELECT id, tmdb_id, title, season, keyword, directory, start, filter,
+            let mut stmt = db.prepare("SELECT id, tmdb_id, title, season, keyword, NULLIF(directory,''), start, filter,
                                        template, interval_minutes, enabled, poster, use_defaults, last_check, progress, check_window
                                        FROM subscriptions ORDER BY id DESC")?;
             let entries = stmt.query_map([], |row| Ok(Entry {
@@ -195,7 +200,7 @@ impl Repository for Store {
                 s.title,
                 s.season,
                 s.keyword,
-                s.directory,
+                s.directory.as_deref().unwrap_or_default(),
                 s.start,
                 s.filter,
                 s.template,

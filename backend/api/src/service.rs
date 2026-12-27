@@ -39,6 +39,7 @@ impl Application {
             } else if !entry.subscription.enabled {
                 continue;
             }
+            entry.subscription.require_directory()?;
             let now = chrono::Utc::now();
             let plan = entry.plan(now, settings.interval_minutes);
             if scheduled && plan.as_ref().is_none_or(|p| p.next_check > now) {
@@ -147,6 +148,27 @@ pub async fn episode_progress(
     Ok(Json(app.repo.episode_progress(id)?))
 }
 pub async fn refresh(State(app): State<App>, Path(id): Path<i64>) -> Result<StatusCode, Error> {
+    scan_directory(app, id, None).await
+}
+
+pub async fn link_directory(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    Json(folder): Json<Folder>,
+) -> Result<StatusCode, Error> {
+    scan_directory(app, id, Some(folder.path)).await
+}
+
+pub async fn unlink_directory(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Error> {
+    let _worker = app.checks.lock().await;
+    app.repo.set_directory(id, None)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn scan_directory(app: App, id: i64, path: Option<String>) -> Result<StatusCode, Error> {
     let _worker = app.checks.lock().await;
     let mut entry = app
         .repo
@@ -154,13 +176,22 @@ pub async fn refresh(State(app): State<App>, Path(id): Path<i64>) -> Result<Stat
         .into_iter()
         .find(|e| e.id == id)
         .ok_or(Error::Missing)?;
+    if let Some(path) = path
+        && entry.subscription.directory.as_deref() != Some(path.trim())
+    {
+        entry.subscription.directory = Some(path);
+        entry.progress = None;
+    }
     let settings = app.repo.settings()?;
     let remote = (app.connect)(settings.clone())?;
     let scan = entry
         .subscription
         .scan(remote.as_ref(), &settings, entry.progress)
         .await?;
-    app.repo.save_progress(id, &scan.progress)?;
+    app.repo.set_directory(
+        id,
+        Some((entry.subscription.require_directory()?, &scan.progress)),
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -170,9 +201,6 @@ pub async fn save(
     Json(mut input): Json<Subscription>,
 ) -> Result<Json<i64>, Error> {
     input.validate()?;
-    if !input.directory.starts_with('/') {
-        return Err(Error::Invalid("保存目录须以 / 开头".into()));
-    }
     let _worker = app.checks.lock().await;
     Ok(Json(app.repo.save(id.map(|p| p.0), &input)?))
 }
@@ -198,6 +226,7 @@ pub async fn live(
     State(app): State<App>,
     Json(input): Json<Subscription>,
 ) -> Result<Json<Task>, Error> {
+    input.require_directory()?;
     let settings = app.repo.settings()?;
     let remote = (app.connect)(settings.clone())?;
     Ok(Json(

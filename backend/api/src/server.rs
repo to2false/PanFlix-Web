@@ -24,6 +24,10 @@ pub fn router(app: service::App) -> Router {
             put(service::save).delete(service::delete),
         )
         .route("/api/subscriptions/{id}/refresh", post(service::refresh))
+        .route(
+            "/api/subscriptions/{id}/directory",
+            put(service::link_directory).delete(service::unlink_directory),
+        )
         .route("/api/preview", post(service::preview))
         .route(
             "/",

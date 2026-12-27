@@ -695,3 +695,125 @@ async fn manual_search_browse_and_transfer() {
     web.abort();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn subscription_directory_changes_are_atomic_and_independent_of_tracking() {
+    use crate::{server, service};
+    let remote = Router::new()
+        .route(
+            "/tv/1",
+            get(|| async { Json(json!({"status":"Returning Series","seasons":[]})) }),
+        )
+        .route(
+            "/tv/1/season/1",
+            get(|| async {
+                Json(json!({"episodes":[
+                    {"episode_number":172,"air_date":"2020-01-01"},
+                    {"episode_number":173,"air_date":"2020-01-02"}
+                ]}))
+            }),
+        )
+        .route(
+            "/file/sort",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let files = match q["pdir_fid"].as_str() {
+                    "0" => json!([
+                        {"fid":"old","dir":true,"file_name":"原目录"},
+                        {"fid":"new","dir":true,"file_name":"新目录"},
+                        {"fid":"empty","dir":true,"file_name":"空目录"},
+                        {"fid":"bad","dir":true,"file_name":"无关目录"}
+                    ]),
+                    "old" => json!([{"fid":"1","dir":false,"file_name":"仙逆.S01E173.mp4"}]),
+                    "new" => json!([{"fid":"2","dir":false,"file_name":"仙逆.S01E172.mp4"}]),
+                    "bad" => json!([{"fid":"3","dir":false,"file_name":"说明.txt"}]),
+                    "empty" => json!([]),
+                    _ => unreachable!(),
+                };
+                Json(json!({"code":0,"data":{"list":files}}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Store::open(dir.path().join("links.db")).unwrap());
+    db.configure(&Settings {
+        tmdb: host,
+        cookie: "fixture=1".into(),
+        telegram: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let app = Arc::new(service::Application {
+        repo: db.clone(),
+        connect: local_clients,
+        checks: Default::default(),
+    });
+    let sub: Subscription = serde_json::from_value(json!({
+        "tmdb_id":1,"title":"仙逆","season":1,"keyword":"仙逆","start":1,"enabled":true,"directory":"/原目录/",
+        "window":{"days":[7],"start":"18:00","end":"20:00","interval_minutes":5}
+    }))
+    .unwrap();
+    let id = db.save(None, &sub).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api", listener.local_addr().unwrap());
+    let router = server::router(app.clone());
+    let endpoint = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let url = format!("{api}/subscriptions/{id}");
+    let directory = format!("{url}/directory");
+    let status =
+        |request: reqwest::RequestBuilder| async move { request.send().await.unwrap().status() };
+    let bind = |path: &str| status(client.put(&directory).json(&json!({"path":path})));
+    let entry = || serde_json::to_value(db.list().unwrap().pop().unwrap()).unwrap();
+    app.run(Some(id), false).await.unwrap();
+    assert_eq!(
+        entry()["progress"]["files"]["173"]["name"],
+        "仙逆.S01E173.mp4"
+    );
+    assert_eq!(bind("新目录").await, 422);
+    assert_eq!(bind("/新目录/").await, 204);
+    let current = entry();
+    assert_eq!(current["directory"], "/新目录/");
+    assert_eq!(current["enabled"], true);
+    assert!(current["last"].is_null());
+    assert_eq!(current["progress"]["missing"], json!([173]));
+    assert!(current["progress"]["files"]["173"].is_null());
+    assert_eq!(
+        current["progress"]["files"]["172"]["name"],
+        "仙逆.S01E172.mp4"
+    );
+    assert_eq!(bind("/无关目录/").await, 422);
+    assert_eq!(bind("/不存在/").await, 502);
+    assert_eq!(entry(), current);
+    assert_eq!(status(client.delete(&directory)).await, 204);
+    let mut unlinked = entry();
+    assert!(
+        unlinked["directory"].is_null()
+            && unlinked["progress"].is_null()
+            && unlinked["last"].is_null()
+    );
+    assert_eq!(unlinked["enabled"], false);
+    assert_eq!(unlinked["window"], current["window"]);
+    assert!(app.run(None, true).await.unwrap().is_empty());
+    assert_eq!(
+        status(client.post(format!("{api}/check?id={id}"))).await,
+        422
+    );
+    assert_eq!(status(client.post(format!("{url}/refresh"))).await, 422);
+    assert_eq!(
+        status(client.post(format!("{api}/preview/live")).json(&unlinked)).await,
+        422
+    );
+    unlinked["keyword"] = json!("仙逆 动漫");
+    assert_eq!(status(client.put(&url).json(&unlinked)).await, 200);
+    unlinked["enabled"] = json!(true);
+    assert_eq!(status(client.put(&url).json(&unlinked)).await, 422);
+    assert_eq!(bind("/空目录/").await, 204);
+    assert_eq!(entry()["progress"]["missing"], json!([173]));
+    assert_eq!(entry()["enabled"], false);
+    assert_eq!(entry()["keyword"], "仙逆 动漫");
+    assert_eq!(db.history(Some(id)).unwrap().len(), 1);
+    endpoint.abort();
+    fixture.abort();
+}

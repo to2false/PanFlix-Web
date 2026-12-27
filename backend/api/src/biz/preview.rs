@@ -93,6 +93,7 @@ pub(super) fn complete(
 impl Snapshot {
     pub fn preview(mut self, today: NaiveDate) -> Result<Preview, Error> {
         let rules = self.subscription.validate()?;
+        self.subscription.require_directory()?;
         let aired = aired(&self.episodes, today);
         let latest_aired = aired.last().copied();
         let suggested_start = if self.directory_files.is_empty() {
