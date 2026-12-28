@@ -148,7 +148,7 @@ export function Library({ settings }: { settings: Settings }) {
                         onClick: () =>
                           modal.confirm({
                             title: '取消追番《' + item.title + '》第 ' + item.season + ' 季？',
-                            content: '已转存的网盘文件会保留。',
+                            content: '未完成的本地下载将停止，网盘和 NAS 已保存的文件会保留。',
                             okText: '取消追番',
                             okButtonProps: { danger: true },
                             cancelText: '保留',

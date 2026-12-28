@@ -3,6 +3,7 @@ import { Button, Checkbox, Form, Input, InputNumber, Switch, Tabs, Tag, Steps } 
 import {
   ArrowLeftOutlined,
   CloudOutlined,
+  HddOutlined,
   ControlOutlined,
   RightOutlined,
   LinkOutlined,
@@ -12,6 +13,7 @@ import {
   VideoCameraOutlined,
 } from '@ant-design/icons'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
+import { Storages } from './Storage'
 import { Channels } from './Channels'
 import { api, type Settings } from './api'
 import { DirectoryInput, Heading, useAction } from './ui'
@@ -230,6 +232,12 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
         </>
       ),
     },
+    {
+      label: '存储空间',
+      icon: <HddOutlined />,
+      title: '',
+      content: section === '4' && !setup ? <Storages /> : null,
+    },
   ]
   return (
     <div className={setup ? 'first-run' : undefined}>
@@ -250,7 +258,7 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
           />
         </>
       ) : (
-        <Heading title="设置" note="设置保存后生效，测试连接使用已保存的配置。" />
+        <Heading title="设置" note={section === '4' ? '存储配置单独保存，测试连接会读取指定目录。' : '设置保存后生效，测试连接使用已保存的配置。'} />
       )}
       <Form
         className={'panel settings' + (showChannels ? ' managing' : '')}
@@ -313,7 +321,7 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
             }))}
           />
         )}
-        <div className="foot">
+        {(setup || section !== '4') && <div className="foot">
           <Button type="primary" htmlType="submit" icon={setup ? undefined : <SaveOutlined />} loading={busy}>
             {setup
               ? services.filter((service) => !service.ready).length === 1
@@ -322,7 +330,7 @@ export function Preferences({ settings: s, reload }: { settings: Settings; reloa
               : '保存设置'}
           </Button>
           {current && <Link to={'/settings?section=' + current.section}>更多设置与连接测试</Link>}
-        </div>
+        </div>}
       </Form>
     </div>
   )

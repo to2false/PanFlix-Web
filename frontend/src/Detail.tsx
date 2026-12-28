@@ -10,6 +10,7 @@ import {
   api, date, title, type DriveFile, type Entry, type Episode, type EpisodeProgress,
   type Season, type Settings, type Task,
 } from './api'
+import { NasPanel } from './NasPanel'
 import { Editor } from './Editor'
 import { windowLabel } from './Schedule'
 import { TaskView } from './History'
@@ -94,7 +95,7 @@ export function Detail({ item, settings, ready, busy, check, update }: {
   })
   const unlink = () => modal.confirm({
     title: '解除本季的网盘关联？',
-    content: '将暂停自动追番并清除本季的网盘进度。网盘文件、检查计划和任务记录都会保留。',
+    content: '将暂停追番并清除网盘进度。如已关联 NAS，也会解除存储关联并停止未完成的下载。已保存的文件、检查计划和任务记录都会保留。',
     okText: '确认解除',
     okButtonProps: { danger: true },
     cancelText: '取消',
@@ -215,6 +216,7 @@ export function Detail({ item, settings, ready, busy, check, update }: {
           </dl>
         </section>
       </div>
+      <NasPanel item={item} />
       {season ? (
         <EpisodeList today={today} detail={detail} episodes={[...(next ? [next] : []), ...aired, ...undated.reverse()]} />
       ) : placeholder}
@@ -225,6 +227,7 @@ export function Detail({ item, settings, ready, busy, check, update }: {
       </Drawer>
       {panel === 'directory' && (
         <DirectoryPicker title={item.directory ? '更换夸克目录' : '关联夸克目录'}
+          note={item.directory ? '切换目录后会解除本季已有的 NAS 关联并停止未完成的下载。' : undefined}
           busy={refreshing} onClose={close} onSelect={link} />
       )}
       {panel && panel !== 'edit' && panel !== 'directory' && (

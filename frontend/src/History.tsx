@@ -1,8 +1,9 @@
 import { useState } from 'react'
-import { Alert, Button, Drawer, Empty, Table, Tag } from 'antd'
+import { Alert, Button, Drawer, Empty, Table, Tabs, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link, useSearchParams } from 'react-router-dom'
 import { date, numbers, type Task } from './api'
+import { Downloads } from './Downloads'
 import { Heading, useData } from './ui'
 
 export function TaskView({ task: t }: { task: Task }) {
@@ -56,17 +57,20 @@ export function TaskView({ task: t }: { task: Task }) {
 export function History() {
   const [params] = useSearchParams()
   const id = params.get('id')
-  const tasks = useData<Task[]>('tasks' + (id ? '?id=' + encodeURIComponent(id) : ''))
+  const [downloads, setDownloads] = useState(false)
+  const tasks = useData<Task[]>(downloads ? null : 'tasks' + (id ? '?id=' + encodeURIComponent(id) : ''))
   const [task, setTask] = useState<Task>()
   return (
     <>
-      <Heading title="任务记录" note="最近 100 次订阅检查">
+      <Heading title="任务记录" note={downloads ? '夸克网盘到 NAS 的下载任务' : '最近 100 次订阅检查'}>
         {id && <Link to="/history">查看全部</Link>}
-        <Button onClick={tasks.reload} icon={<ReloadOutlined />}>
+        {!downloads && <Button onClick={tasks.reload} icon={<ReloadOutlined />}>
           刷新
-        </Button>
+        </Button>}
       </Heading>
-      {!tasks.value ? (
+      <Tabs activeKey={downloads ? 'nas' : 'checks'} onChange={key => setDownloads(key === 'nas')}
+        items={[{ key: 'checks', label: '追番检查' }, { key: 'nas', label: '本地下载' }]} />
+      {downloads ? <Downloads id={id ? Number(id) : undefined} /> : !tasks.value ? (
         tasks.placeholder
       ) : (
         <Table

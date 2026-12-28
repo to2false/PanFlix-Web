@@ -1098,3 +1098,66 @@ nav a .anticon {
     font-size: 13px;
   }
 }
+
+.nas-panel {
+  border: 1px solid var(--border);
+  margin-top: 16px;
+  padding: 18px 24px;
+}
+.nas-panel h2 .anticon, .nas-row .anticon-hdd {
+  color: var(--accent);
+}
+.nas-panel > .spread:first-child {
+  margin-bottom: 10px;
+}
+.nas-panel .spread, .nas-row .spread, .nas-row .flex {
+  flex-wrap: wrap;
+}
+.nas-panel .ant-btn, .nas-row .ant-btn-link, .nas-row .ant-btn-text {
+  padding-inline: 8px;
+}
+.nas-form, .downloads {
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.nas-form .ant-form-item, .nas-form .spread {
+  margin-bottom: 16px;
+}
+.nas-form .ant-radio-group, .nas-choices.ant-checkbox-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.nas-choices.ant-checkbox-group {
+  max-height: 32vh;
+  overflow-y: auto;
+  margin-bottom: 16px;
+}
+.nas-choices label {
+  width: 100%;
+}
+.nas-row {
+  padding: 16px 0;
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.nas-row p {
+  margin: 6px 0;
+}
+.nas-filters {
+  overflow-x: auto;
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .nas-panel {
+    padding: 14px;
+  }
+  .nas-panel .actions, .nas-panel .flex {
+    gap: 6px;
+  }
+  .nas-panel .ant-btn {
+    font-size: 13px;
+    padding-inline: 5px;
+  }
+}

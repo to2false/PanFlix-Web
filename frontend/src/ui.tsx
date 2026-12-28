@@ -114,8 +114,9 @@ export function DirectoryInput({
   )
 }
 
-export function DirectoryPicker({ title = '选择夸克目录', busy = false, onClose, onSelect }: {
+export function DirectoryPicker({ title = '选择夸克目录', note, busy = false, onClose, onSelect }: {
   title?: string
+  note?: string
   busy?: boolean
   onClose: () => void
   onSelect: (path: string) => void
@@ -134,6 +135,7 @@ export function DirectoryPicker({ title = '选择夸克目录', busy = false, on
       confirmLoading={busy}
       onOk={() => onSelect(path)}
     >
+      {note && <p>{note}</p>}
       <div className="flex path">
         <Button
           aria-label="上一级"
