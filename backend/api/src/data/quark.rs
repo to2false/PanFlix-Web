@@ -1,7 +1,11 @@
 use super::external::{Clients, response};
-use crate::biz::{Directory, Drive, Error, File, FilePage, Link, Shared, TransferOutcome};
+use crate::biz::{
+    Directory, DownloadSource, Drive, Error, File, FilePage, Link, Repository, Shared,
+    TransferOutcome,
+};
 use async_trait::async_trait;
-use reqwest::{Method, RequestBuilder};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use reqwest::{Method, RequestBuilder, Response, header::SET_COOKIE};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{num::NonZeroU32, time::Duration};
@@ -14,6 +18,47 @@ struct Reply {
 }
 
 const PAGE_SIZE: u64 = 50;
+const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
+const DOWNLOAD_REFERER: &str = "https://pan.quark.cn";
+
+fn refreshed_cookie(current: &str, response: &Response) -> Option<String> {
+    let session = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .find_map(|header| {
+            let pair = header.to_str().ok()?.split(';').next()?.trim();
+            pair.strip_prefix("__puus=")
+                .filter(|value| !value.is_empty())
+                .map(|_| pair)
+        })?;
+    let mut parts: Vec<_> = current
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.starts_with("__puus="))
+        .collect();
+    parts.push(session);
+    Some(parts.join("; "))
+}
+
+impl Reply {
+    async fn read(res: Response, stage: &str) -> Result<Self, Error> {
+        let result: Self = res
+            .json()
+            .await
+            .map_err(|_| Error::External(format!("{stage} · 夸克响应异常")))?;
+        match result.code {
+            401 | 403 | 31001 => Err(Error::External("夸克凭据失效或无权限".into())),
+            _ => Ok(result),
+        }
+    }
+    fn checked(self, stage: &str) -> Result<Self, Error> {
+        match self.code {
+            0 => Ok(self),
+            code => Err(Error::External(format!("{stage} · 夸克错误码 {code}"))),
+        }
+    }
+}
 
 impl Clients {
     fn quark(&self, method: Method, path: &str) -> RequestBuilder {
@@ -24,26 +69,17 @@ impl Clients {
             .header("Origin", "https://pan.quark.cn")
             .header("Cookie", &self.settings.cookie)
     }
-    async fn reply(&self, req: RequestBuilder, stage: &str) -> Result<Reply, Error> {
+    async fn send_quark(&self, req: RequestBuilder, stage: &str) -> Result<Response, Error> {
         if self.settings.cookie.is_empty() {
             return Err(Error::External("尚未配置夸克 Cookie".into()));
         }
-        let result: Reply = response(req, stage)
-            .await?
-            .json()
-            .await
-            .map_err(|_| Error::External(format!("{stage} · 夸克响应异常")))?;
-        match result.code {
-            401 | 403 | 31001 => Err(Error::External("夸克凭据失效或无权限".into())),
-            _ => Ok(result),
-        }
+        response(req, stage).await
+    }
+    async fn reply(&self, req: RequestBuilder, stage: &str) -> Result<Reply, Error> {
+        Reply::read(self.send_quark(req, stage).await?, stage).await
     }
     async fn call(&self, req: RequestBuilder, stage: &str) -> Result<Reply, Error> {
-        let result = self.reply(req, stage).await?;
-        match result.code {
-            0 => Ok(result),
-            code => Err(Error::External(format!("{stage} · 夸克错误码 {code}"))),
-        }
+        self.reply(req, stage).await?.checked(stage)
     }
     async fn file_page(
         &self,
@@ -113,8 +149,144 @@ impl Clients {
     }
 }
 
+const PART_SIZE: u64 = 8 * 1024 * 1024;
+
+async fn fetch_video(req: RequestBuilder) -> Result<Response, Error> {
+    let res = response(req, "读取夸克原文件").await?;
+    let mime = res
+        .headers()
+        .get("Content-Type")
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or("");
+    if mime.starts_with("text/html") || mime.starts_with("application/json") {
+        return Err(Error::External("夸克未返回视频文件".into()));
+    }
+    Ok(res)
+}
+
+async fn fetch_part(req: &RequestBuilder, start: u64, total: u64) -> Result<Response, Error> {
+    let end = start.saturating_add(PART_SIZE).min(total) - 1;
+    let get = req
+        .try_clone()
+        .ok_or_else(|| Error::External("无法创建分段请求".into()))?;
+    let res = fetch_video(get.header("Range", format!("bytes={start}-{end}"))).await?;
+    // A server may ignore the initial range and send the entire file instead.
+    if start == 0 && res.status() == 200 {
+        return Ok(res);
+    }
+    let expected = format!("bytes {start}-{end}/{total}");
+    if res.status() != 206
+        || res
+            .headers()
+            .get("Content-Range")
+            .is_none_or(|v| v != expected.as_str())
+        || res.content_length().is_some_and(|n| n != end - start + 1)
+    {
+        return Err(Error::External("夸克分段范围或文件大小不匹配".into()));
+    }
+    Ok(res)
+}
+
+async fn original_file(req: RequestBuilder, size: Option<u64>) -> Result<DownloadSource, Error> {
+    let interrupted = |_| Error::External("夸克文件下载中断".into());
+    let full = |res: Response| {
+        if res.status() != 200 || res.headers().contains_key("Content-Range") {
+            return Err(Error::External("夸克未返回完整视频文件".into()));
+        }
+        Ok(DownloadSource {
+            size: res.content_length().or(size),
+            stream: res.bytes_stream().map_err(interrupted).boxed(),
+        })
+    };
+    let Some(total) = size.filter(|n| *n > 0) else {
+        return full(fetch_video(req).await?);
+    };
+    let first = fetch_part(&req, 0, total).await?;
+    if first.status() == 200 {
+        return full(first);
+    }
+    let stream = stream::try_unfold(
+        (req, Some(first), 0u64),
+        move |(req, first, start)| async move {
+            if start == total {
+                return Ok(None);
+            }
+            let res = match first {
+                Some(res) => res,
+                None => fetch_part(&req, start, total).await?,
+            };
+            let bytes = res.bytes().await.map_err(interrupted)?;
+            let len = bytes.len() as u64;
+            if len != (total - start).min(PART_SIZE) {
+                return Err(Error::External("夸克分段数据不完整".into()));
+            }
+            Ok(Some((bytes, (req, None, start + len))))
+        },
+    );
+    Ok(DownloadSource {
+        size,
+        stream: stream.boxed(),
+    })
+}
+
 #[async_trait]
 impl Drive for Clients {
+    async fn download(
+        &self,
+        fid: &str,
+        size: Option<u64>,
+        repo: &dyn Repository,
+    ) -> Result<DownloadSource, Error> {
+        let stage = "获取夸克下载地址";
+        let current = &self.settings.cookie;
+        let req = self
+            .http
+            .post(&self.quark_download_url)
+            .query(&[("fr", "pc"), ("pr", "ucpro")])
+            .header("User-Agent", DOWNLOAD_UA)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Referer", DOWNLOAD_REFERER)
+            .header("Cookie", current)
+            .json(&json!({"fids":[fid]}));
+        let res = self.send_quark(req, stage).await?;
+        let updated = refreshed_cookie(current, &res);
+        let reply = Reply::read(res, stage).await?.checked(stage)?;
+        let cookie = updated.as_deref().unwrap_or(current);
+        if cookie != current {
+            repo.refresh_quark_cookie(current, cookie)?;
+        }
+        let url = reply
+            .data
+            .as_ref()
+            .and_then(|data| data[0]["download_url"].as_str())
+            .and_then(|s| url::Url::parse(s).ok())
+            .ok_or_else(|| Error::External("夸克未返回原文件下载地址".into()))?;
+        let same_origin = url::Url::parse(&self.quark_download_url)
+            .is_ok_and(|base| base.origin() == url.origin());
+        if !same_origin && url.scheme() != "https" {
+            return Err(Error::External("无效的夸克下载地址".into()));
+        }
+        // Metadata calls have a short total timeout. Media downloads need an idle timeout instead.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(DOWNLOAD_UA)
+            .build()
+            .map_err(|_| Error::External("下载客户端初始化失败".into()))?;
+        let send_cookie = same_origin || url.host_str().is_some_and(|h| h.ends_with(".quark.cn"));
+        let mut req = client.get(url).header("Referer", DOWNLOAD_REFERER);
+        if send_cookie {
+            req = req.header("Cookie", cookie);
+        }
+        let size = reply
+            .data
+            .as_ref()
+            .and_then(|d| d[0]["size"].as_u64())
+            .or(size);
+        original_file(req, size).await
+    }
+
     async fn directory(&self, path: &str) -> Result<Directory, Error> {
         if !path.starts_with('/') {
             return Err(Error::Invalid("夸克目录需以 / 开头".into()));

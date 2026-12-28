@@ -1,4 +1,5 @@
 mod matcher;
+pub mod nas;
 mod preview;
 mod remote;
 mod schedule;
@@ -100,9 +101,10 @@ pub struct EpisodeProgress {
     pub stale: bool,
 }
 
-pub trait Repository: Send + Sync {
+pub trait Repository: nas::NasRepository + Send + Sync {
     fn settings(&self) -> Result<Settings, Error>;
     fn configure(&self, settings: &Settings) -> Result<(), Error>;
+    fn refresh_quark_cookie(&self, previous: &str, updated: &str) -> Result<(), Error>;
     fn set_directory(&self, id: i64, link: Option<(&str, &Progress)>) -> Result<(), Error>;
     fn record(&self, id: i64, task: &Task) -> Result<(), Error>;
     fn history(&self, id: Option<i64>) -> Result<Vec<Task>, Error>;

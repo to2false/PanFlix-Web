@@ -6,13 +6,17 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "socks", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "socks", "rustls-tls-webpki-roots"] }
+smb = { version = "0.13", default-features = false, features = ["async", "sign", "encrypt"] }
+roxmltree = "0.21"
+percent-encoding = "2"
+futures-util = "0.3"
 scraper = { version = "0.27", default-features = false }
 url = "2"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

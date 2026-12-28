@@ -1,5 +1,7 @@
 mod external;
+mod nas;
 mod quark;
+pub mod storage;
 mod telegram;
 mod tmdb_web;
 use crate::biz::{
@@ -30,6 +32,15 @@ impl Store {
                 tx.execute_batch(include_str!("../../../database/migrations/003_window.sql"))?;
                 tx.commit()?;
             }
+            if version < 4 {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../../../database/migrations/004_nas.sql"))?;
+                tx.commit()?;
+            }
+            db.execute(
+                "UPDATE nas_downloads SET state=?,attempts=0,transferred=0 WHERE state=?",
+                params![crate::biz::nas::WAITING, crate::biz::nas::RUNNING],
+            )?;
             Ok(())
         })?;
         Ok(store)
@@ -95,12 +106,34 @@ impl Repository for Store {
             Ok(())
         })
     }
+    fn refresh_quark_cookie(&self, previous: &str, updated: &str) -> Result<(), Error> {
+        self.with_connection(|db| {
+            db.execute(
+                "UPDATE settings SET body=json_set(body,'$.cookie',?1)
+                 WHERE id=1 AND json_extract(body,'$.cookie')=?2",
+                params![updated, previous],
+            )?;
+            Ok(())
+        })
+    }
     fn set_directory(&self, id: i64, link: Option<(&str, &Progress)>) -> Result<(), Error> {
         // The existing NOT NULL column stores an unlinked subscription as an empty path.
         let path = link.map_or("", |(path, _)| path);
         let progress = link.map(|(_, progress)| encode(progress)).transpose()?;
         self.with_connection(|db| {
-            if db.execute(
+            let tx = db.transaction()?;
+            let changed = tx
+                .query_row(
+                    "SELECT directory<>? FROM subscriptions WHERE id=?",
+                    params![path, id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            if changed {
+                nas::detach(&tx, id)?;
+            }
+            if tx.execute(
                 "UPDATE subscriptions SET directory=?1, progress=?2,
                  enabled=CASE WHEN ?1='' THEN 0 ELSE enabled END,
                  last_check=CASE WHEN directory=?1 THEN last_check END WHERE id=?3",
@@ -109,6 +142,10 @@ impl Repository for Store {
             {
                 return Err(Error::Missing);
             }
+            if let Some((_, snapshot)) = link {
+                nas::new_episodes(&tx, id, snapshot)?;
+            }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -131,6 +168,9 @@ impl Repository for Store {
                     id
                 ],
             )?;
+            if let Some(snapshot) = &t.progress {
+                nas::new_episodes(&tx, id, snapshot)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -212,7 +252,16 @@ impl Repository for Store {
                 id
             ];
             if let Some(id) = id {
-                let changed = db.execute(
+                let tx = db.transaction()?;
+                let changed_source = tx.query_row(
+                    "SELECT tmdb_id<>? OR season<>? OR directory<>? FROM subscriptions WHERE id=?",
+                    params![s.tmdb_id,s.season,s.directory.as_deref().unwrap_or_default(),id],
+                    |r|r.get::<_,bool>(0),
+                ).optional()?.ok_or(Error::Missing)?;
+                if changed_source {
+                    nas::detach(&tx, id)?;
+                }
+                let changed = tx.execute(
                     "UPDATE subscriptions SET tmdb_id=?1, title=?2, season=?3,
                     keyword=?4, directory=?5, start=?6, filter=?7, template=?8, interval_minutes=?9,
                     enabled=?10,poster=?11,use_defaults=?12,check_window=?13,
@@ -223,6 +272,7 @@ impl Repository for Store {
                 if changed == 0 {
                     return Err(Error::Missing);
                 }
+                tx.commit()?;
                 Ok(id)
             } else {
                 db.execute(
@@ -237,9 +287,12 @@ impl Repository for Store {
 
     fn delete(&self, id: i64) -> Result<(), Error> {
         self.with_connection(|db| {
-            if db.execute("DELETE FROM subscriptions WHERE id=?", [id])? == 0 {
+            let tx = db.transaction()?;
+            nas::detach(&tx, id)?;
+            if tx.execute("DELETE FROM subscriptions WHERE id=?", [id])? == 0 {
                 return Err(Error::Missing);
             }
+            tx.commit()?;
             Ok(())
         })
     }

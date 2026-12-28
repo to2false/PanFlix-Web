@@ -1,4 +1,4 @@
-use super::{Episode, Error, matcher};
+use super::{Episode, Error, Repository, matcher};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -205,8 +205,21 @@ pub trait SearchSource: Send + Sync {
         before: Option<u64>,
     ) -> Result<Results, Error>;
 }
+pub type FileStream = futures_util::stream::BoxStream<'static, Result<axum::body::Bytes, Error>>;
+
+pub struct DownloadSource {
+    pub size: Option<u64>,
+    pub stream: FileStream,
+}
+
 #[async_trait]
 pub trait Drive: Send + Sync {
+    async fn download(
+        &self,
+        fid: &str,
+        size: Option<u64>,
+        repo: &dyn Repository,
+    ) -> Result<DownloadSource, Error>;
     async fn directory(&self, path: &str) -> Result<Directory, Error>;
     async fn open_share(&self, link: &Link) -> Result<Shared, Error>;
     async fn share_page(

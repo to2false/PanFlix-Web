@@ -15,6 +15,7 @@ fn local_clients(settings: Settings) -> Result<Arc<dyn Remote>, Error> {
     let mut remote = Clients::new(settings)?;
     remote.tmdb_url = remote.settings.tmdb.clone();
     remote.quark_url = remote.tmdb_url.clone();
+    remote.quark_download_url = format!("{}/file/download", remote.tmdb_url);
     remote.telegram_url = remote.tmdb_url.clone();
     Ok(Arc::new(remote))
 }
@@ -389,7 +390,64 @@ async fn preview_transfer_retry_and_stop() {
     assert!(task.matches[0].result.starts_with("转存失败"));
     assert_eq!(task.matches[1].result, "已转存");
     assert_eq!(task.matches[2].result, "已转存");
+    // Linking at E198 must enqueue only successfully saved later episodes, even at the finale.
+    use crate::biz::nas::*;
+    let storage = db
+        .save_storage(
+            &serde_json::from_value(
+                json!({"name":"test","kind":1,"address":"https://nas.example","directory":"/"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let binding: Bind = serde_json::from_value(
+        json!({"storage_id":storage,"directory":"/","enabled":true,"mode":"new"}),
+    )
+    .unwrap();
+    db.enqueue(
+        id,
+        &binding,
+        true,
+        Batch {
+            latest: None,
+            after_episode: 198,
+            files: Default::default(),
+        },
+    )
+    .unwrap();
     db.record(id, &task).unwrap();
+    assert_eq!(db.downloads(Some(id)).unwrap().len(), 2);
+    let a = db.claim().unwrap().unwrap();
+    assert_eq!(
+        (a.episode, a.fid.as_str(), a.name.as_str()),
+        (199, "saved", "剧.S01E199.mp4")
+    );
+    let b = db.claim().unwrap().unwrap();
+    assert_eq!(b.episode, 200);
+    db.control(b.id, "pause").unwrap();
+    let restored = Store::open(dir.path().join("history.db")).unwrap();
+    let resumed = restored.claim().unwrap().unwrap();
+    assert_eq!(resumed.id, a.id);
+    restored
+        .finish(&resumed, Err(Error::External("离线".into())))
+        .unwrap();
+    assert!(restored.claim().unwrap().is_none());
+    assert!(
+        restored
+            .downloads(Some(id))
+            .unwrap()
+            .iter()
+            .any(|j| j.id == a.id && j.retry_at.is_some())
+    );
+    restored.control(b.id, "resume").unwrap();
+    assert_eq!(restored.claim().unwrap().unwrap().id, b.id);
+    restored.finish(&b, Ok(9000)).unwrap();
+    assert_eq!(restored.nas_link(id).unwrap().unwrap().latest, Some(200));
+    assert!(restored.delete_storage(storage).is_err());
+    restored.unlink_nas(id).unwrap();
+    assert!(restored.claim().unwrap().is_none());
+    assert!(restored.control(a.id, "resume").is_err());
+    restored.delete_storage(storage).unwrap();
     let detail = db.episode_progress(id).unwrap();
     assert!(!detail.stale);
     assert_eq!(detail.matches.len(), task.matches.len());
@@ -816,4 +874,386 @@ async fn subscription_directory_changes_are_atomic_and_independent_of_tracking()
     assert_eq!(db.history(Some(id)).unwrap().len(), 1);
     endpoint.abort();
     fixture.abort();
+}
+
+#[tokio::test]
+async fn nas_storage_is_private_and_rejects_unsafe_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Store::open(dir.path().join("nas.db")).unwrap());
+    let app = Arc::new(crate::service::Application {
+        repo: db.clone(),
+        connect: local_clients,
+        checks: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api/nas/storages", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, crate::server::router(app))
+            .await
+            .unwrap()
+    });
+    let client = reqwest::Client::new();
+    let mut storage = json!({"name":"家庭","kind":1,"address":"https://nas.example/dav","username":"test","password":"fixture-secret","directory":"/剧集/"});
+    let save = |s: &Value| client.post(&api).json(s).send();
+    let result = save(&storage).await.unwrap();
+    assert_eq!(result.status(), 200);
+    let id = result.json::<i64>().await.unwrap();
+    let list = client
+        .get(&api)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(list[0]["id"], id);
+    assert!(!list.to_string().contains("fixture-secret"));
+    storage["id"] = json!(id);
+    storage["password"] = json!("");
+    storage["name"] = json!("家庭 NAS");
+    assert_eq!(save(&storage).await.unwrap().status(), 200);
+    storage["address"] = json!("https://other.example/");
+    assert_eq!(save(&storage).await.unwrap().status(), 422);
+    storage["address"] = json!("https://nas.example/dav");
+    storage["directory"] = json!("/../outside");
+    assert_eq!(save(&storage).await.unwrap().status(), 422);
+    storage["kind"] = json!(2);
+    storage["directory"] = json!("/");
+    storage["address"] = json!("smb://host");
+    assert_eq!(save(&storage).await.unwrap().status(), 422);
+    web.abort();
+}
+
+#[tokio::test]
+async fn quark_original_download_refreshes_session() {
+    use axum::http::{HeaderMap, StatusCode, header::SET_COOKIE};
+    use axum::response::IntoResponse;
+    use futures_util::TryStreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let address = format!("{base}/video");
+    let fixture = Router::new()
+        .route(
+            "/file/download",
+            post(
+                move |headers: HeaderMap,
+                      Query(q): Query<HashMap<String, String>>,
+                      Json(body): Json<Value>| async move {
+                    if !headers["user-agent"]
+                        .to_str()
+                        .unwrap()
+                        .contains("quark-cloud-drive/2.5.20")
+                        || headers.contains_key("origin")
+                        || q.len() != 2
+                    {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"code":23018})))
+                            .into_response();
+                    }
+                    assert_eq!(q["fr"], "pc");
+                    assert_eq!(q["pr"], "ucpro");
+                    assert_eq!(headers["referer"], "https://pan.quark.cn");
+                    assert_eq!(headers["accept"], "application/json, text/plain, */*");
+                    assert_eq!(body, json!({"fids":["owned"]}));
+                    let cookie = headers["cookie"].to_str().unwrap();
+                    let data = Json(json!({"code":0,"data":[{"download_url":address}]}));
+                    if cookie == "account=1; __puus=new==" {
+                        return data.into_response();
+                    }
+                    assert!(matches!(cookie, "account=1; __puus=old" | "account=1"));
+                    (
+                        [
+                            (SET_COOKIE, "other=ignored"),
+                            (SET_COOKIE, "__puus=new==; Path=/; HttpOnly"),
+                        ],
+                        data,
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/video",
+            get(|headers: HeaderMap| async move {
+                assert!(
+                    headers["user-agent"]
+                        .to_str()
+                        .unwrap()
+                        .contains("quark-cloud-drive/2.5.20")
+                );
+                assert_eq!(headers["referer"], "https://pan.quark.cn");
+                assert_eq!(headers["cookie"], "account=1; __puus=new==");
+                assert!(!headers.contains_key("range"));
+                "video"
+            }),
+        );
+    let web = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path().join("download.db")).unwrap();
+    let mut settings = Settings {
+        tmdb: base,
+        cookie: "account=1; __puus=old".into(),
+        ..Default::default()
+    };
+    db.configure(&settings).unwrap();
+    for _ in 0..2 {
+        let mut client = Clients::new(db.settings().unwrap()).unwrap();
+        assert_eq!(
+            client.quark_download_url,
+            "https://drive.quark.cn/1/clouddrive/file/download"
+        );
+        client.quark_url = format!("{}/metadata", settings.tmdb);
+        client.quark_download_url = format!("{}/file/download", settings.tmdb);
+        let mut file = client.download("owned", None, &db).await.unwrap();
+        assert_eq!(file.stream.try_next().await.unwrap().unwrap(), "video");
+        assert_eq!(db.settings().unwrap().cookie, "account=1; __puus=new==");
+    }
+    settings.cookie = "account=1".into();
+    let stale = local_clients(settings.clone()).unwrap();
+    settings.cookie = "account=2".into();
+    db.configure(&settings).unwrap();
+    assert_eq!(
+        stale
+            .download("owned", None, &db)
+            .await
+            .unwrap()
+            .stream
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap(),
+        "video"
+    );
+    assert_eq!(db.settings().unwrap().cookie, "account=2");
+    web.abort();
+}
+
+const RANGE_PART: usize = 8 * 1024 * 1024;
+const RANGE_TOTAL: usize = RANGE_PART + 3;
+
+async fn ranged_video(
+    axum::extract::Path(mode): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+    let range = headers.get("range").and_then(|h| h.to_str().ok());
+    let (header, bytes) = match range {
+        Some("bytes=0-8388607") if mode == "full" => return vec![7u8; RANGE_TOTAL].into_response(),
+        Some("bytes=0-8388607") => (
+            format!("bytes 0-8388607/{RANGE_TOTAL}"),
+            vec![1u8; RANGE_PART],
+        ),
+        Some("bytes=8388608-8388610") => {
+            let header = match mode.as_str() {
+                "wrong" => format!("bytes 0-2/{RANGE_TOTAL}"),
+                "changed" => format!("bytes 8388608-8388610/{}", RANGE_TOTAL + 1),
+                "ignored" => return vec![2u8; 3].into_response(),
+                _ => format!("bytes 8388608-8388610/{RANGE_TOTAL}"),
+            };
+            (header, vec![2u8; if mode == "short" { 2 } else { 3 }])
+        }
+        _ => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+    };
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [("content-range", header)],
+        bytes,
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn quark_download_checks_each_bounded_range() {
+    use futures_util::TryStreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let address = format!("{base}/video");
+    let app = Router::new()
+        .route(
+            "/file/download",
+            post(move |Json(data): Json<Value>| async move {
+                let url = format!("{}/{}", address, data["fids"][0].as_str().unwrap());
+                Json(json!({"code":0,"data":[{"download_url":url,"size":RANGE_TOTAL}]}))
+            }),
+        )
+        .route("/video/{mode}", get(ranged_video));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path().join("ranges.db")).unwrap();
+    let client = local_clients(Settings {
+        tmdb: base,
+        cookie: "fixture=1".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    for mode in ["ok", "full", "wrong", "changed", "ignored", "short"] {
+        let source = client.download(mode, None, &db).await.unwrap();
+        let mut bytes = vec![];
+        let result = source
+            .stream
+            .try_for_each(|chunk| {
+                bytes.extend_from_slice(&chunk);
+                std::future::ready(Ok(()))
+            })
+            .await;
+        match mode {
+            "ok" => {
+                result.unwrap();
+                assert_eq!(bytes.len(), RANGE_TOTAL);
+                assert!(bytes[..RANGE_PART].iter().all(|v| *v == 1));
+                assert_eq!(&bytes[RANGE_PART..], &[2, 2, 2]);
+            }
+            "full" => {
+                result.unwrap();
+                assert_eq!(bytes.len(), RANGE_TOTAL);
+                assert!(bytes.iter().all(|v| *v == 7));
+            }
+            _ => {
+                assert!(result.is_err(), "{mode} must fail");
+                assert_eq!(bytes.len(), RANGE_PART);
+            }
+        }
+    }
+    server.abort();
+}
+
+// Use disposable shares only. Each run creates a new test video on each share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PANFLIX_TEST_WEBDAV and PANFLIX_TEST_SMB disposable shares"]
+async fn nas_downloads_to_webdav_and_smb() {
+    use crate::service;
+    use std::time::Duration;
+    let webdav = std::env::var("PANFLIX_TEST_WEBDAV").unwrap();
+    let smb = std::env::var("PANFLIX_TEST_SMB").unwrap();
+    let episode = chrono::Utc::now().timestamp() as u32;
+    let name = format!("示例 #&.S01E{episode}.mp4");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let file_url = format!("{host}/video/ok");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let length = Arc::new(AtomicU64::new(RANGE_TOTAL as u64));
+    let size = length.clone();
+    let fixture=Router::new()
+        .route("/tv/1", get(|| async {Json(json!({"status":"Returning Series","seasons":[]}))}))
+        .route("/tv/1/season/1", get(move ||async move {Json(json!({"episodes":[{"episode_number":episode,"air_date":"2020-01-01","name":"示例分集"}]}))}))
+        .route("/file/sort",get(move || async move {
+            Json(json!({"code":0,"data":{"list":[{"fid":"owned","dir":false,"file_name":name,"size":size.load(Ordering::Relaxed)}]}}))
+        }))
+        .route("/file/download",post(move |Json(data):Json<Value>|async move {
+            assert_eq!(data["fids"],json!(["owned"]));
+            Json(json!({"code":0,"data":[{"download_url":file_url}]}))
+        }))
+        .route("/video/{mode}",get(ranged_video));
+    let upstream = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Store::open(dir.path().join("nas.db")).unwrap());
+    db.configure(&Settings {
+        tmdb: host,
+        cookie: "fixture=1".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let app = Arc::new(service::Application {
+        repo: db.clone(),
+        connect: local_clients,
+        checks: Default::default(),
+    });
+    let sub:Subscription=serde_json::from_value(json!({"tmdb_id":1,"title":"示例","season":1,"keyword":"示例","directory":"/","enabled":false,"start":1})).unwrap();
+    let id = db.save(None, &sub).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api", listener.local_addr().unwrap());
+    let worker = tokio::spawn(service::nas::worker(app.clone()));
+    let web = tokio::spawn(async move {
+        axum::serve(listener, crate::server::router(app))
+            .await
+            .unwrap()
+    });
+    let http = reqwest::Client::new();
+    let post = |path: &str| http.post(format!("{api}/{path}"));
+    let link = format!("{api}/subscriptions/{id}/nas");
+    for (kind, address) in [(1, webdav), (2, smb)] {
+        let storage = json!({"kind":kind,"name":"临时","address":address,"username":std::env::var("PANFLIX_TEST_USER").unwrap_or_default(),"password":std::env::var("PANFLIX_TEST_PASSWORD").unwrap_or_default(),"directory":"/"});
+        let store = post("nas/storages")
+            .json(&storage)
+            .send()
+            .await
+            .unwrap()
+            .json::<i64>()
+            .await
+            .unwrap();
+        let listing = post("nas/browse")
+            .json(&json!({"storage":storage,"path":"/"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            listing.status().is_success(),
+            "browse {kind}: {}",
+            listing.text().await.unwrap()
+        );
+        let response = http
+            .put(&link)
+            .json(&json!({"storage_id":store,"directory":"/","enabled":true,"mode":"new"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "0");
+        let sync = || {
+            http.post(format!("{link}/sync"))
+                .json(&json!({"mode":"missing"}))
+                .send()
+        };
+        assert_eq!(sync().await.unwrap().text().await.unwrap(), "1");
+        let jobs = format!("{api}/nas/downloads?id={id}");
+        let latest = || http.get(&jobs).send();
+        let mut completed = false;
+        for _ in 0..80 {
+            let task = latest().await.unwrap().json::<Value>().await.unwrap()[0].clone();
+            assert_eq!(task["message"], "", "kind {kind} {task}");
+            if task["state"] == 2 {
+                assert_eq!(task["transferred"], RANGE_TOTAL as u64);
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(completed, "kind {kind}");
+        assert_eq!(sync().await.unwrap().text().await.unwrap(), "0");
+        assert_eq!(
+            http.get(&link)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["latest"],
+            episode
+        );
+        length.store(RANGE_TOTAL as u64 + 1, Ordering::Relaxed);
+        assert_eq!(sync().await.unwrap().text().await.unwrap(), "1");
+        for _ in 0..80 {
+            let task = latest().await.unwrap().json::<Value>().await.unwrap()[0].clone();
+            if task["state"] == 3 {
+                assert!(task["message"].as_str().unwrap().contains("同名"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let status = http
+            .get(&link)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(status["failed"], 1);
+        assert_ne!(
+            status["latest"], episode,
+            "a size conflict must not count as synchronized"
+        );
+        length.store(RANGE_TOTAL as u64, Ordering::Relaxed);
+    }
+    worker.abort();
+    web.abort();
+    upstream.abort();
 }

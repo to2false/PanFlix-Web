@@ -31,6 +31,8 @@ pub struct Summary {
 
 #[derive(Serialize, Deserialize)]
 pub struct Saved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fid: Option<String>,
     pub name: String,
     pub source: Option<String>,
     pub size: Option<u64>,
@@ -95,17 +97,21 @@ pub struct Scan {
 }
 
 impl Subscription {
+    pub fn rules(&mut self, settings: &Settings) -> Result<Rules, Error> {
+        if self.use_defaults {
+            self.filter = settings.filter.clone();
+            self.template = settings.template.clone();
+        }
+        self.validate()
+    }
+
     pub async fn scan(
         &mut self,
         remote: &dyn Remote,
         settings: &Settings,
         previous: Option<Progress>,
     ) -> Result<Scan, Error> {
-        if self.use_defaults {
-            self.filter = settings.filter.clone();
-            self.template = settings.template.clone();
-        }
-        let rules = self.validate()?;
+        let rules = self.rules(settings)?;
         let path = self.require_directory()?;
         let season = remote.season(self.tmdb_id, self.season).await?;
         let dir = remote.directory(path).await?;
@@ -128,6 +134,7 @@ impl Subscription {
                 files.insert(
                     n,
                     Saved {
+                        fid: Some(file.fid.clone()),
                         name: file.name.clone(),
                         source,
                         size: file.size,
@@ -297,6 +304,7 @@ impl Task {
                     progress.files.insert(
                         hit.episode,
                         Saved {
+                            fid: Some(id),
                             name,
                             source: Some(hit.share_url.clone()),
                             size: file.size,

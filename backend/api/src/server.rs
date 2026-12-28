@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub fn router(app: service::App) -> Router {
     Router::new()
+        .merge(service::nas::routes())
         .route("/api/library", get(service::library))
         .route("/api/subscriptions", get(service::list).post(service::save))
         .route(
@@ -84,6 +85,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         connect: Clients::connect,
         checks: tokio::sync::Mutex::new(()),
     });
+    tokio::spawn(service::nas::worker(app.clone()));
     let worker = app.clone();
     tokio::spawn(async move {
         loop {
